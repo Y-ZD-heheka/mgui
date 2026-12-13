@@ -1,0 +1,21 @@
+# Build directories (CMake presets write here)
+build/
+build-*/
+
+# Compiler / linker droppings
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+!cmake/*.lib
+
+# Windows reserved-name junk file created by stray redirects
+nul
+
+# Editor / IDE state
+.vs/
+.idea/
+*.user
+# Agent session scratch
+.zcode/

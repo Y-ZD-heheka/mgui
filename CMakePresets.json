@@ -1,0 +1,68 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": { "major": 3, "minor": 20 },
+    "configurePresets": [
+        {
+            "name": "clang-cl-debug",
+            "displayName": "clang-cl + Ninja (Debug)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang-cl",
+                "CMAKE_CXX_COMPILER": "clang-cl",
+                "CMAKE_BUILD_TYPE": "Debug"
+            },
+            "environment": {
+                "HTTPS_PROXY": "http://192.168.1.101:7890",
+                "HTTP_PROXY": "http://192.168.1.101:7890"
+            }
+        },
+        {
+            "name": "clang-cl-release",
+            "displayName": "clang-cl + Ninja (Release)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-release",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang-cl",
+                "CMAKE_CXX_COMPILER": "clang-cl",
+                "CMAKE_BUILD_TYPE": "Release"
+            },
+            "environment": {
+                "HTTPS_PROXY": "http://192.168.1.101:7890",
+                "HTTP_PROXY": "http://192.168.1.101:7890"
+            }
+        },
+        {
+            "name": "clang-cl-asan",
+            "displayName": "clang-cl + Ninja (Debug + AddressSanitizer)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-asan",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang-cl",
+                "CMAKE_CXX_COMPILER": "clang-cl",
+                "CMAKE_BUILD_TYPE": "Debug",
+                "MGUI_ENABLE_ASAN": "ON"
+            },
+            "environment": {
+                "HTTPS_PROXY": "http://192.168.1.101:7890",
+                "HTTP_PROXY": "http://192.168.1.101:7890"
+            }
+        }
+    ],
+    "buildPresets": [
+        { "name": "build-debug", "configurePreset": "clang-cl-debug" },
+        { "name": "build-release", "configurePreset": "clang-cl-release" },
+        { "name": "build-asan", "configurePreset": "clang-cl-asan" }
+    ],
+    "testPresets": [
+        { "name": "test-debug", "configurePreset": "clang-cl-debug" },
+        { "name": "test-release", "configurePreset": "clang-cl-release" },
+        {
+            "name": "test-asan",
+            "configurePreset": "clang-cl-asan",
+            "environment": {
+                "ASAN_OPTIONS": "halt_on_error=1"
+            }
+        }
+    ]
+}

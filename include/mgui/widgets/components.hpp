@@ -1,0 +1,319 @@
+// Common GUI components beyond the basics in controls.hpp:
+// TextBox, RadioButton, ToggleSwitch, ComboBox, Tabs, MenuBar, Dialog,
+// Separator.
+#pragma once
+
+#include "mgui/widgets/controls.hpp"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace mgui::widgets {
+
+// ---------------------------------------------------------------------------
+// Separator: 1px rule, horizontal or vertical.
+// ---------------------------------------------------------------------------
+class Separator : public Widget {
+public:
+    enum class Dir { Horizontal, Vertical };
+
+    explicit Separator(Dir dir = Dir::Horizontal) : dir_(dir) {}
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+
+private:
+    Dir dir_;
+};
+
+// ---------------------------------------------------------------------------
+// TextBox: single-line editable text with caret, selection (shift/arrows,
+// Ctrl+A), clipboard copy/paste (Ctrl+C/V) and placeholder text.
+// ---------------------------------------------------------------------------
+class TextBox : public Widget {
+public:
+    TextBox(std::string placeholder = "",
+            std::function<void(const std::string&)> on_change = nullptr);
+
+    const std::string& text() const { return text_; }
+    void set_text(std::string t, bool notify = false);
+    size_t caret() const { return caret_; }
+    bool has_selection() const { return sel_anchor_ != caret_; }
+    std::string selected_text() const;
+
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+    bool on_mouse(const MouseEvent& ev) override;
+    bool on_key(const KeyEvent& ev) override;
+    bool on_char(uint32_t codepoint) override;
+    void on_update(float dt) override;
+    CursorHint cursor_hint() const override { return CursorHint::IBeam; }
+
+private:
+    // Codepoint-index helpers over the UTF-8 buffer.
+    void rebuild_offsets();
+    size_t byte_of(size_t cp_index) const;
+    size_t cp_at_byte(size_t b) const;
+    size_t cp_count() const;
+    void replace_selection(const std::string& utf8);
+    void copy_selection();
+    void paste();
+    // Prefix widths measured once per draw, reused by click hit-testing.
+    void measure_prefixes(render::RenderContext& rc) const;
+    float prefix_width(size_t cp) const;
+
+    std::string text_;
+    std::string placeholder_;
+    std::vector<size_t> offsets_; // byte offset per codepoint (+1 sentinel)
+    mutable std::vector<float> prefix_widths_;
+    mutable bool prefix_widths_valid_ = false;
+    size_t caret_ = 0;            // codepoint index
+    size_t sel_anchor_ = 0;       // codepoint index
+    float blink_ = 0.0f;
+    bool caret_on_ = true;
+    std::function<void(const std::string&)> on_change_;
+};
+
+// ---------------------------------------------------------------------------
+// RadioButton: mutually exclusive within `group` (searched tree-wide).
+// ---------------------------------------------------------------------------
+class RadioButton : public Widget {
+public:
+    RadioButton(std::string label, std::string group, bool checked = false,
+                std::function<void(bool)> on_change = nullptr);
+
+    bool checked() const { return checked_; }
+    void set_checked(bool v, bool notify = false);
+
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+    bool on_mouse(const MouseEvent& ev) override;
+    void on_update(float dt) override;
+    bool is_animating() const override {
+        return !hover_t_.settled() || !press_t_.settled();
+    }
+    CursorHint cursor_hint() const override { return CursorHint::Hand; }
+
+private:
+    void uncheck_group();
+
+    std::string label_;
+    std::string group_;
+    bool checked_ = false;
+    std::function<void(bool)> on_change_;
+    Tween hover_t_; // 0 = none, 1 = hovered
+    Tween press_t_; // 0 = idle, 1 = pressed (dot toward accent_pressed)
+    bool pressing_ = false;
+};
+
+// ---------------------------------------------------------------------------
+// ToggleSwitch: animated on/off switch.
+// ---------------------------------------------------------------------------
+class ToggleSwitch : public Widget {
+public:
+    ToggleSwitch(bool on = false,
+                 std::function<void(bool)> on_change = nullptr);
+
+    bool on() const { return on_; }
+    void set_on(bool v, bool notify = false);
+
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+    bool on_mouse(const MouseEvent& ev) override;
+    void on_update(float dt) override;
+    bool is_animating() const override {
+        return !knob_.settled() || !hover_t_.settled();
+    }
+    CursorHint cursor_hint() const override { return CursorHint::Hand; }
+
+private:
+    bool on_ = false;
+    std::function<void(bool)> on_change_;
+    Tween knob_;   // 0 = off, 1 = on
+    Tween hover_t_; // 0 = none, 1 = hovered (track brightens)
+};
+
+// ---------------------------------------------------------------------------
+// ComboBox: closed button + overlay popup list.
+// ---------------------------------------------------------------------------
+class ComboBox : public Widget {
+public:
+    ComboBox(std::vector<std::string> items,
+             std::function<void(size_t, const std::string&)> on_select =
+                 nullptr);
+
+    size_t selected() const { return selected_; }
+    const std::string& value() const {
+        return selected_ < items_.size() ? items_[selected_] : empty_;
+    }
+    void set_selected(size_t i, bool notify = false);
+    bool is_open() const { return open_; }
+    void open(bool v);
+
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+    bool on_mouse(const MouseEvent& ev) override;
+    void on_update(float dt) override;
+    bool is_animating() const override { return !hover_t_.settled(); }
+
+    // Called by the popup when a row is clicked.
+    void pick(size_t index);
+
+    static constexpr float kRowHeight = 28.0f;
+    const std::vector<std::string>& items() const { return items_; }
+
+private:
+    std::vector<std::string> items_;
+    std::string empty_;
+    size_t selected_ = 0;
+    bool open_ = false;
+    Widget* popup_ = nullptr; // ComboPopup child, created lazily
+    std::function<void(size_t, const std::string&)> on_select_;
+    Tween hover_t_; // header hover (closed state bg toward control_hover)
+};
+
+// Internal overlay list drawn by ComboBox. Not part of the public API.
+class ComboPopup : public Widget {
+public:
+    explicit ComboPopup(ComboBox* owner) : owner_(owner) {
+        overlay = true;
+        focusable = false;
+    }
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+    bool on_mouse(const MouseEvent& ev) override;
+    void on_update(float dt) override;
+    bool is_animating() const override;
+
+private:
+    void sync_row_tweens();
+
+    ComboBox* owner_;
+    size_t hover_row_ = static_cast<size_t>(-1);
+    std::vector<Tween> row_tweens_; // per-row hover fade (target set in update)
+    // Row-list top inset captured during draw (theme.spacing_tiny) so the
+    // mouse hit-test stays in sync without theme access in on_mouse.
+    float row_top_inset_ = 4.0f;
+};
+
+// ---------------------------------------------------------------------------
+// Tabs: tab bar + page switching; children are the pages.
+// ---------------------------------------------------------------------------
+class Tabs : public Widget {
+public:
+    explicit Tabs(std::vector<std::string> titles);
+
+    size_t active() const { return active_; }
+    void set_active(size_t i);
+
+    static constexpr float kBarHeight = 34.0f;
+
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+    bool on_mouse(const MouseEvent& ev) override;
+    void on_update(float dt) override;
+    bool is_animating() const override;
+    void layout_pages();
+
+private:
+    void sync_tab_tweens();
+
+    std::vector<std::string> titles_;
+    mutable std::vector<float> tab_widths_; // filled during draw
+    size_t active_ = 0;
+    size_t hovered_tab_ = static_cast<size_t>(-1);
+    std::vector<Tween> tab_hover_; // per-tab hover fade
+    std::vector<Tween> tab_press_; // per-tab press replay (value 1 -> 0)
+    // Bar insets captured during draw (theme.spacing_tiny) so hit layout in
+    // on_mouse stays in sync without theme access.
+    float bar_inset_ = 4.0f;
+};
+
+// ---------------------------------------------------------------------------
+// MenuBar: horizontal top-level menus with overlay dropdowns.
+// ---------------------------------------------------------------------------
+class MenuBar : public Widget {
+public:
+    struct Item {
+        std::string label;
+        std::function<void()> action;
+    };
+
+    void add_menu(std::string title, std::vector<Item> items);
+    size_t menu_count() const { return menus_.size(); }
+    bool has_open_menu() const { return open_menu_ != static_cast<size_t>(-1); }
+    void close_menu();
+
+    static constexpr float kBarHeight = 32.0f;
+    static constexpr float kItemHeight = 28.0f;
+
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+    bool on_mouse(const MouseEvent& ev) override;
+    void on_update(float dt) override;
+    bool is_animating() const override;
+
+    // Internal overlay dropdown.
+    class Popup : public Widget {
+    public:
+        explicit Popup(MenuBar* owner) : owner_(owner) { overlay = true; }
+        void draw(render::RenderContext& rc, const Theme& theme) override;
+        bool on_mouse(const MouseEvent& ev) override;
+        void on_update(float dt) override;
+        bool is_animating() const override;
+
+    private:
+        void sync_row_tweens();
+
+        MenuBar* owner_;
+        size_t hover_row_ = static_cast<size_t>(-1);
+        std::vector<Tween> row_tweens_; // per-row hover fade
+        // Row-list top inset captured during draw (theme.spacing_tiny) so
+        // the mouse hit-test stays in sync without theme access.
+        float row_top_inset_ = 4.0f;
+    };
+
+private:
+    struct Menu {
+        std::string title;
+        std::vector<Item> items;
+    };
+
+    void open_menu(size_t index);
+
+    std::vector<Menu> menus_;
+    std::vector<float> menu_widths_; // filled during draw
+    size_t open_menu_ = static_cast<size_t>(-1);
+    Popup* popup_ = nullptr;
+    Tween open_t_; // open-item highlight fade-in/out
+};
+
+// ---------------------------------------------------------------------------
+// Dialog: modal overlay with a centered panel. Open via
+// WidgetRoot::open_modal(dialog).
+// ---------------------------------------------------------------------------
+class Dialog : public Widget {
+public:
+    explicit Dialog(std::string title);
+
+    void set_panel_size(float w, float h) { panel_w_ = w; panel_h_ = h; }
+    RectF panel_bounds_local() const;
+    void layout_children();
+    // The centered panel: add dialog content (buttons, labels) as its
+    // children using panel-local coordinates.
+    Panel* panel() { return panel_; }
+
+    void draw(render::RenderContext& rc, const Theme& theme) override;
+
+    // Keyboard handling (appended), key-down only:
+    //   Enter -> default_button_->trigger() (false when no default button,
+    //            so the key keeps bubbling)
+    //   Escape -> cancel_button_->trigger() when set, otherwise closes the
+    //             modal and hides the dialog (same convention as the demo's
+    //             OK button).
+    void set_default_button(Button* b) { default_button_ = b; }
+    void set_cancel_button(Button* b) { cancel_button_ = b; }
+    bool on_key(const KeyEvent& ev) override;
+
+private:
+    std::string title_;
+    float panel_w_ = 420.0f;
+    float panel_h_ = 260.0f;
+    Panel* panel_ = nullptr;
+    Button* default_button_ = nullptr;
+    Button* cancel_button_ = nullptr;
+};
+
+} // namespace mgui::widgets
