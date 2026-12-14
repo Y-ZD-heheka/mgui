@@ -13,9 +13,24 @@
 //                                  animation phases are NOT reproducible.
 //   input=click|x,y                Move + left-down + left-up at (x,y).
 //   input=move|x,y                 Mouse move to (x,y).
-//   input=key|K                    Key K (name, case-insensitive: escape,
+//   input=key|K[|mods]             Key K (name, case-insensitive: escape,
 //                                  enter, tab, space, arrows, ..., a/v/c/x/z/
-//                                  y, f1..f12 as in the Key enum).
+//                                  y, f1..f12 as in the Key enum). Optional
+//                                  third '|'-separated field: '+'-joined
+//                                  modifiers ctrl/control, shift, alt (e.g.
+//                                  input=key|a|ctrl). The event is a
+//                                  Kind::Key down+up pair carrying the mods
+//                                  in KeyEvent::mods — bare a/v/c/x/z/y do
+//                                  NOT insert text; use input=text for that.
+//   input=text|<chars>             Inject one Kind::Char event per UTF-8
+//                                  codepoint of <chars> — the text-insertion
+//                                  path (what WM_CHAR drives), the only way
+//                                  to type into a focused TextBox. <chars> is
+//                                  the literal rest of the line. Characters
+//                                  are only consumed by the focused widget;
+//                                  pair with a pixel check (capture +
+//                                  check=diff) when the timeline must prove
+//                                  the text arrived.
 //   input=scroll|dy                Wheel scroll dy at the last mouse position
 //                                  (positive = scroll up, same sign as
 //                                  MouseEvent::scroll_delta).
@@ -60,11 +75,14 @@
 // check prints "FAIL ...", writes the failing frame PNG plus a diff mask
 // (changed pixels in white) into <fail_dir> (default "build/visual_fail",
 // relative to the process CWD) and run_timeline() returns 1. Parse errors,
-// timeouts and missing captures return 2. On every exit path the application
+// timeouts and missing captures return 2. Timeouts cover every wait for
+// UI-loop progress (cfg.wait_timeout, default 60 s): a stalled or exited UI
+// loop fails the run with a diagnostic instead of hanging forever. On every exit path the application
 // is NOT stopped by the runner itself — the caller stops it (demo.cpp does,
 // right after run_timeline returns, from the same thread).
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <string>
 
@@ -95,6 +113,11 @@ struct TimelineConfig {
 
     // Failure-artifact directory (created on demand, relative to CWD).
     std::string fail_dir = "build/visual_fail";
+
+    // Bound on any wait for UI-loop progress (tick waits and t= waits):
+    // if the UI loop stalls or exits mid-timeline the runner must fail with
+    // a diagnostic instead of hanging forever. Default 60 s.
+    std::chrono::seconds wait_timeout = std::chrono::seconds(60);
 };
 
 // Parses and runs the timeline script at <path>. Blocks until the timeline

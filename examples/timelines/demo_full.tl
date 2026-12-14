@@ -126,11 +126,20 @@ capture=list_scrolled
 check=diff|list_hover|list_scrolled|min=0.5
 
 # ---- 7. dialog: scrim darkening + centered panel + Esc close + focus ----
-# Opened via the menu (File -> About...) on purpose: neither the menu title
-# nor a popup row is focusable, so keyboard focus stays on the ToggleSwitch
-# from section 4. (Clicking the "Show dialog" button instead would move
-# focus onto that focusable Button and legitimately change the focus ring
-# between the pre-dialog and post-Esc captures.)
+# Opened via the menu (File -> About...).
+# Prime: one throwaway dialog cycle first. close_modal() drops keyboard
+# focus when the dialog closes (focus must not linger in a hidden subtree),
+# and a click on a live non-focusable widget does NOT clear focus, so the
+# throwaway cycle is the deterministic way to reach a focus-ring-free state
+# before the baseline. Without it, the ToggleSwitch focus ring live at
+# pre_dialog would legitimately vanish at after_esc and pollute the
+# convergence check with an intentional state change (368 px outline).
+input=click|25,16
+t=0.3
+input=click|40,50
+t=0.4
+input=key|Escape
+t=0.4
 input=move|1900,60
 t=0.7
 capture=pre_dialog
@@ -148,12 +157,23 @@ capture=after_esc
 check=converged|after_esc|pre_dialog|max=0.01
 check=focus|outside_dialog
 
-# ---- 8. textbox caret blink (phase-aligned captures) ----
+# ---- 8. textbox: text insertion + caret blink (phase-aligned captures) ----
+# input=text drives the WM_CHAR path (Kind::Char per codepoint) — the only
+# route that inserts into a focused TextBox; a bare input=key|a would be a
+# silent no-op. box_empty (focused, empty: caret only) vs box_typed must
+# differ by at least min=0.01% of pixels: if the characters never arrive
+# (box still empty) only the caret phase can differ (~0.001%) and the check
+# FAILS instead of passing silently.
+input=click|231,417
+t=0.2
+capture=box_empty
+input=text|Hello MGUI 12345
+t=0.4
+capture=box_typed
+check=diff|box_empty|box_typed|min=0.01
 # sync=blink waits for the next caret-toggle publication, so caret_a lands
 # right after one blink flip and caret_b right after the next: the two
 # captures are guaranteed to be in opposite caret phases.
-input=click|231,417
-t=0.2
 sync=blink
 capture=caret_a
 sync=blink

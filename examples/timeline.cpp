@@ -40,11 +40,13 @@ struct Step {
     double t = 0.0;
 
     // input=
-    enum class InputKind : uint8_t { Click, Move, Key, Scroll } input =
+    enum class InputKind : uint8_t { Click, Move, Key, Scroll, Text } input =
         InputKind::Click;
     float x = 0.0f, y = 0.0f;
     float scroll = 0.0f;
     Key key = Key::Unknown;
+    uint8_t mods = ModNone;          // key= step modifiers (KeyEvent::mods)
+    std::string text;                // text= step: UTF-8 char sequence
 
     // sync=
     std::string sync;
@@ -86,6 +88,50 @@ std::string to_lower(std::string s) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
+}
+
+// Decode UTF-8 into codepoints for the text= step. Invalid/truncated
+// sequences are skipped (the DSL is ASCII-oriented; this only ever affects
+// malformed scripts, which should not wedge the runner).
+std::vector<uint32_t> decode_utf8(const std::string& s) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint8_t b = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0;
+        int extra = 0;
+        if (b < 0x80) {
+            cp = b;
+        } else if ((b & 0xE0) == 0xC0) {
+            cp = b & 0x1Fu;
+            extra = 1;
+        } else if ((b & 0xF0) == 0xE0) {
+            cp = b & 0x0Fu;
+            extra = 2;
+        } else if ((b & 0xF8) == 0xF0) {
+            cp = b & 0x07u;
+            extra = 3;
+        } else {
+            ++i;
+            continue;
+        }
+        bool ok = true;
+        for (int k = 1; k <= extra; ++k) {
+            if (i + static_cast<size_t>(k) >= s.size()) {
+                ok = false;
+                break;
+            }
+            const uint8_t cb = static_cast<uint8_t>(s[i + static_cast<size_t>(k)]);
+            if ((cb & 0xC0) != 0x80) {
+                ok = false;
+                break;
+            }
+            cp = (cp << 6) | (cb & 0x3Fu);
+        }
+        if (ok) out.push_back(cp);
+        i += static_cast<size_t>(extra) + 1;
+    }
+    return out;
 }
 
 bool parse_key_name(const std::string& name, Key& out) {
@@ -192,8 +238,31 @@ int parse_timeline(const std::string& path, std::vector<Step>& steps,
                     return fail("input " + kind + " needs numeric x,y");
             } else if (kind == "key") {
                 st.input = Step::InputKind::Key;
-                if (!parse_key_name(arg, st.key))
-                    return fail("unsupported key name: " + arg);
+                // Optional third field: '+'-joined modifier names, e.g.
+                // input=key|a|ctrl or input=key|left|ctrl+shift.
+                const auto key_parts = split(arg, '|');
+                if (key_parts.size() > 2)
+                    return fail("key takes at most one '|K|mods' form");
+                if (!parse_key_name(key_parts[0], st.key))
+                    return fail("unsupported key name: " + key_parts[0]);
+                if (key_parts.size() == 2) {
+                    for (const std::string& m : split(key_parts[1], '+')) {
+                        const std::string mn = to_lower(trim(m));
+                        if (mn == "ctrl" || mn == "control")
+                            st.mods |= ModCtrl;
+                        else if (mn == "shift")
+                            st.mods |= ModShift;
+                        else if (mn == "alt")
+                            st.mods |= ModAlt;
+                        else
+                            return fail("unknown modifier: " + m);
+                    }
+                }
+            } else if (kind == "text") {
+                st.input = Step::InputKind::Text;
+                // Everything after the first '|' is the literal text.
+                st.text = arg;
+                if (st.text.empty()) return fail("input=text needs text to type");
             } else if (kind == "scroll") {
                 st.input = Step::InputKind::Scroll;
                 char* end = nullptr;
@@ -274,11 +343,28 @@ private:
     }
 
     // Advances n UI-loop update ticks (the virtual clock in fixed-dt mode).
-    void wait_ticks(uint64_t n) {
+    // Bounded by cfg_.wait_timeout like wait_virtual(): a stalled or exited
+    // UI loop must fail the run with a diagnostic, never hang the runner.
+    // Returns false (and prints the failure) on timeout.
+    bool wait_ticks(uint64_t n) {
         const uint64_t target = app_.ui_update_count() + n;
+        const auto deadline = Clock::now() + cfg_.wait_timeout;
         while (app_.ui_update_count() < target) {
+            if (Clock::now() > deadline) {
+                fail_step("tick wait timed out: UI loop stalled "
+                          "(ui_update_count stuck at " +
+                          std::to_string(app_.ui_update_count()) + ", wanted " +
+                          std::to_string(target) + " within " +
+                          std::to_string(
+                              static_cast<long long>(
+                                  std::chrono::duration<double>(cfg_.wait_timeout)
+                                      .count())) +
+                          "s)");
+                return false;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        return true;
     }
 
     void inject(const InputEvent& ev) { app_.debug().inject(ev); }
@@ -342,10 +428,17 @@ bool Runner::wait_virtual(double delta) {
         const uint64_t target_ticks =
             base_ticks_ + static_cast<uint64_t>(
                               std::llround(new_vtime / static_cast<double>(cfg_.fixed_dt)));
-        const auto deadline = Clock::now() + std::chrono::seconds(60);
+        const auto deadline = Clock::now() + cfg_.wait_timeout;
         while (app_.ui_update_count() < target_ticks) {
             if (Clock::now() > deadline) {
-                fail_step("virtual time wait timed out");
+                fail_step("virtual time wait timed out: UI loop stalled "
+                          "(ui_update_count=" +
+                          std::to_string(app_.ui_update_count()) + ", wanted " +
+                          std::to_string(target_ticks) + " within " +
+                          std::to_string(static_cast<long long>(
+                              std::chrono::duration<double>(cfg_.wait_timeout)
+                                  .count())) +
+                          "s)");
                 return false;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -374,10 +467,22 @@ bool Runner::do_input(const Step& s) {
             InputEvent ev;
             ev.kind = InputEvent::Kind::Key;
             ev.key.key = s.key;
+            ev.key.mods = s.mods; // e.g. Ctrl+A / Ctrl+V / Ctrl+C
             ev.key.down = true;
             inject(ev);
             ev.key.down = false;
             inject(ev);
+            return true;
+        }
+        case Step::InputKind::Text: {
+            // One Kind::Char event per codepoint — the WM_CHAR text path
+            // (a bare Kind::Key a/v/c/x/z/y never inserts text).
+            for (const uint32_t cp : decode_utf8(s.text)) {
+                InputEvent ev;
+                ev.kind = InputEvent::Kind::Char;
+                ev.codepoint = cp;
+                inject(ev);
+            }
             return true;
         }
         case Step::InputKind::Scroll: {
@@ -406,7 +511,7 @@ bool Runner::do_sync(const Step& s) {
             fail_step("sync=blink: no frame published (is a caret blinking?)");
             return false;
         }
-        wait_ticks(1);
+        if (!wait_ticks(1)) return false; // stalled UI: wait_ticks reported
     }
     return true;
 }
@@ -418,7 +523,7 @@ bool Runner::do_capture(const Step& s) {
     int stable = 0;
     auto deadline = Clock::now() + std::chrono::seconds(10);
     while (stable < 3) {
-        wait_ticks(2);
+        if (!wait_ticks(2)) return false; // stalled UI: wait_ticks reported
         const uint64_t p = pub();
         stable = (p == last_pub) ? stable + 1 : 0;
         last_pub = p;
@@ -428,11 +533,30 @@ bool Runner::do_capture(const Step& s) {
         }
     }
     // 2. Drain the render backlog so the grabbed frame is the latest state.
+    // NOT "rendered == published": FrameHandoff is latest-wins and drops
+    // stale Ready slots without rendering them (older frames behind a newer
+    // publish), while frames_published counts every publish -- so rendered
+    // can sit permanently one frame below pub after any publish burst and
+    // the equality is unreachable. What matters for grab correctness is
+    // that nothing is in flight or queued when the grab is armed: wait
+    // until the rendered count stops advancing (an in-flight or queued
+    // frame would bump it within a few ms), so the post-arm rebuild is the
+    // next frame the render thread draws and fulfils the grab with.
+    uint64_t last_rendered = rendered();
+    int stable_rendered = 0;
     deadline = Clock::now() + std::chrono::seconds(10);
-    while (rendered() < pub()) {
-        wait_ticks(1);
+    while (stable_rendered < 3) {
+        if (!wait_ticks(2)) return false; // stalled UI: wait_ticks reported
+        const uint64_t r = rendered();
+        stable_rendered = (r == last_rendered) ? stable_rendered + 1 : 0;
+        last_rendered = r;
         if (Clock::now() > deadline) {
-            fail_step("capture: render backlog never drained");
+            // Diagnostics: which side froze. Ticks frozen = the UI thread is
+            // blocked; ticks advancing + rendered frozen while pub keeps
+            // rising = the render thread stalled behind the UI.
+            fail_step("capture: render backlog never drained (pub=" +
+                      std::to_string(pub()) + ", rendered=" +
+                      std::to_string(rendered()) + ")");
             return false;
         }
     }
