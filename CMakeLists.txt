@@ -65,6 +65,7 @@ add_library(mgui
     src/render/image.cpp
     src/widgets/image_view.cpp
     src/widgets/list_view.cpp
+    src/widgets/tree_view.cpp
 )
 target_include_directories(mgui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(mgui PUBLIC cxx_std_23)
