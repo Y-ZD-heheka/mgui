@@ -800,6 +800,10 @@ void Stack::layout_children() {
 
     float cursor = padding_;
     for (auto& child : children_) {
+        // Hidden children are skipped entirely: they consume no space and
+        // leave no gap (draw and hit test skip them too; same semantics as
+        // the layout containers in layouts.cpp).
+        if (!child->visible) continue;
         if (vertical) {
             child->set_bounds(padding_, cursor, cross, extent);
         } else {

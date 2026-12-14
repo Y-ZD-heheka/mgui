@@ -63,6 +63,7 @@ public:
         T* raw = w.get();
         raw->parent = this;
         children_.push_back(std::move(w));
+        on_child_added(raw);
         return raw;
     }
 
@@ -71,6 +72,7 @@ public:
         Widget* raw = w.get();
         raw->parent = this;
         children_.push_back(std::move(w));
+        on_child_added(raw);
         return raw;
     }
 
@@ -125,6 +127,14 @@ public:
     virtual bool on_mouse(const MouseEvent& ev);
     virtual bool on_key(const KeyEvent& ev);
     virtual bool on_char(uint32_t codepoint);
+
+    // ---- Structural changes ----
+    // Fired after add_child/add_owned appended `child` to this widget.
+    // Containers that lay out their children override it to mark their
+    // cached layout invalid, so the next layout pass (e.g. the
+    // relayout_if_needed inside draw) picks the new child up even when the
+    // container's own bounds did not change. Default: no-op.
+    virtual void on_child_added(Widget* child) { (void)child; }
 
     // ---- Cursor ----
     virtual CursorHint cursor_hint() const { return CursorHint::Arrow; }

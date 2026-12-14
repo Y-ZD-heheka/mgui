@@ -113,7 +113,16 @@ void GridLayout::place(Widget* w, size_t row, size_t col, size_t row_span,
 }
 
 void GridLayout::layout_children() {
-    const size_t n = children().size();
+    // Hidden children are excluded from layout entirely (draw and hit test
+    // skip them too): visible children pack as if the hidden ones were not
+    // there, so no hole is left behind. `order` maps layout slot -> child
+    // index; placements_ stays keyed by the original child index.
+    std::vector<size_t> order;
+    order.reserve(children().size());
+    for (size_t i = 0; i < children().size(); ++i) {
+        if (children()[i]->visible) order.push_back(i);
+    }
+    const size_t n = order.size();
     if (n == 0 || rows_ == 0 || cols_ == 0) return;
 
     const float avail_w = std::max(0.0f, bounds().w - 2 * padding_);
@@ -132,7 +141,8 @@ void GridLayout::layout_children() {
     std::vector<uint8_t> occupied(rows_ * cols_, 0);
     const auto cell = [&](size_t r, size_t c) { return r * cols_ + c; };
 
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t k = 0; k < n; ++k) {
+        const size_t i = order[k];
         const Placement& p = i < placements_.size() ? placements_[i]
                                                     : Placement{};
         if (!p.explicit_) continue;
@@ -141,22 +151,22 @@ void GridLayout::layout_children() {
                 occupied[cell(r, c)] = 1;
             }
         }
-        resolved[i] = p;
+        resolved[k] = p;
     }
-    for (size_t i = 0; i < n; ++i) {
-        if (resolved[i].explicit_) continue;
+    for (size_t k = 0; k < n; ++k) {
+        if (resolved[k].explicit_) continue;
         bool placed = false;
         for (size_t r = 0; r < rows_ && !placed; ++r) {
             for (size_t c = 0; c < cols_ && !placed; ++c) {
                 if (occupied[cell(r, c)]) continue;
                 occupied[cell(r, c)] = 1;
-                resolved[i] = {r, c, 1, 1, false};
+                resolved[k] = {r, c, 1, 1, false};
                 placed = true;
             }
         }
         if (!placed) {
             // Grid full: keep the pre-span overflow behavior.
-            resolved[i] = {i / cols_, i % cols_, 1, 1, false};
+            resolved[k] = {order[k] / cols_, order[k] % cols_, 1, 1, false};
         }
     }
 
@@ -179,8 +189,9 @@ void GridLayout::layout_children() {
         (avail_h - spacing_y_ * static_cast<float>(rows_ - 1)) /
         static_cast<float>(rows_);
 
-    for (size_t i = 0; i < n; ++i) {
-        const Placement& p = resolved[i];
+    for (size_t k = 0; k < n; ++k) {
+        const Placement& p = resolved[k];
+        Widget* child = children()[order[k]].get();
         if (p.row < rows_ && p.col < cols_) {
             const float x = padding_ + col_off[p.col];
             const float y = padding_ + row_off[p.row];
@@ -189,10 +200,9 @@ void GridLayout::layout_children() {
                             spacing_x_;
             const float h = row_off[p.row + p.row_span] - row_off[p.row] -
                             spacing_y_;
-            children()[i]->set_bounds(x, y, std::max(0.0f, w),
-                                      std::max(0.0f, h));
+            child->set_bounds(x, y, std::max(0.0f, w), std::max(0.0f, h));
         } else {
-            children()[i]->set_bounds(
+            child->set_bounds(
                 padding_ + static_cast<float>(p.col) *
                                (legacy_cell_w + spacing_x_),
                 padding_ + static_cast<float>(p.row) *
@@ -205,7 +215,10 @@ void GridLayout::layout_children() {
 }
 
 void GridLayout::relayout_if_needed() {
-    if (bounds().w != last_w_ || bounds().h != last_h_) layout_children();
+    if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
+        dirty_ = false;
+        layout_children();
+    }
 }
 
 void GridLayout::draw(render::RenderContext& rc, const Theme& theme) {
@@ -226,6 +239,11 @@ void FlowLayout::layout_children() {
 
     for (size_t i = 0; i < n; ++i) {
         Widget* child = children()[i].get();
+        // Hidden children consume no space and are not repositioned (draw
+        // and hit test skip them too), so later children close the gap.
+        // child_ws_ stays keyed by the original child index.
+        if (!child->visible) continue;
+
         float w = i < child_ws_.size() ? child_ws_[i] : 0.0f;
         if (w <= 0.0f) w = child->bounds().w; // app-provided preferred width
         if (w <= 0.0f) w = 80.0f;             // fallback
@@ -245,7 +263,10 @@ void FlowLayout::layout_children() {
 }
 
 void FlowLayout::relayout_if_needed() {
-    if (bounds().w != last_w_ || bounds().h != last_h_) layout_children();
+    if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
+        dirty_ = false;
+        layout_children();
+    }
 }
 
 void FlowLayout::draw(render::RenderContext& rc, const Theme& theme) {
@@ -285,6 +306,9 @@ void FormLayout::layout_children() {
 
     float y = padding_;
     for (Row& r : rows_) {
+        // A row is laid out only while both parts are visible; a hidden row
+        // leaves no vertical gap (draw and hit test skip invisible children).
+        if (!r.label->visible || !r.field->visible) continue;
         r.label->set_bounds(padding_, y, label_w, row_h_);
         r.field->set_bounds(field_x, y, field_w, row_h_);
         y += row_h_ + spacing_;
@@ -294,7 +318,10 @@ void FormLayout::layout_children() {
 }
 
 void FormLayout::relayout_if_needed() {
-    if (bounds().w != last_w_ || bounds().h != last_h_) layout_children();
+    if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
+        dirty_ = false;
+        layout_children();
+    }
 }
 
 void FormLayout::draw(render::RenderContext& rc, const Theme& theme) {
@@ -321,6 +348,8 @@ void AnchorLayout::set_anchor(Widget* w, const AnchorSpec& spec) {
 void AnchorLayout::layout_children() {
     const RectF& b = bounds();
     for (auto& [w, spec] : anchors_) {
+        // Hidden children are skipped (draw and hit test skip them too).
+        if (!w->visible) continue;
         float cw = w->bounds().w;
         float ch = w->bounds().h;
         if (spec.stretch_x) cw = std::max(0.0f, b.w - 2 * spec.margin);
@@ -345,7 +374,10 @@ void AnchorLayout::layout_children() {
 }
 
 void AnchorLayout::relayout_if_needed() {
-    if (bounds().w != last_w_ || bounds().h != last_h_) layout_children();
+    if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
+        dirty_ = false;
+        layout_children();
+    }
 }
 
 void AnchorLayout::draw(render::RenderContext& rc, const Theme& theme) {
@@ -375,6 +407,10 @@ void SplitPane::set_stretch(size_t i, float factor) {
 
 void SplitPane::set_sizes(const std::vector<float>& px) {
     sizes_ = px;
+    // Apply immediately: without the dirty flag relayout_if_needed would be
+    // a no-op while the bounds are unchanged, leaving sizes() and the
+    // rendered child bounds inconsistent.
+    dirty_ = true;
     relayout_if_needed();
 }
 
@@ -461,10 +497,15 @@ void SplitPane::place_children() {
     const size_t n = children().size();
     float pos = 0.0f;
     for (size_t i = 0; i < n; ++i) {
-        if (orientation_ == Orientation::Horizontal) {
-            children()[i]->set_bounds(pos, 0.0f, sizes_[i], bounds().h);
-        } else {
-            children()[i]->set_bounds(0.0f, pos, bounds().w, sizes_[i]);
+        // Hidden panes are not repositioned (draw and hit test skip them
+        // too), but they keep their slot in the size map: handles, drag
+        // clamping and sizes() persistence all count every child.
+        if (children()[i]->visible) {
+            if (orientation_ == Orientation::Horizontal) {
+                children()[i]->set_bounds(pos, 0.0f, sizes_[i], bounds().h);
+            } else {
+                children()[i]->set_bounds(0.0f, pos, bounds().w, sizes_[i]);
+            }
         }
         pos += sizes_[i] + handle_w_;
     }
@@ -473,7 +514,10 @@ void SplitPane::place_children() {
 }
 
 void SplitPane::relayout_if_needed() {
-    if (bounds().w != last_w_ || bounds().h != last_h_) layout_children();
+    if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
+        dirty_ = false;
+        layout_children();
+    }
 }
 
 CursorHint SplitPane::cursor_hint() const {
@@ -670,11 +714,18 @@ void DockPanel::layout_children() {
     const size_t n = children().size();
     if (n == 0) return;
 
-    RectF avail = bounds(); // local coordinates
+    // Children are positioned in the panel's LOCAL space: the available rect
+    // always starts at the local origin (0, 0). Starting from bounds() would
+    // carry the panel's own offset (relative to its parent) into every
+    // child and shift the whole dock layout out of the panel.
+    RectF avail(0.0f, 0.0f, bounds().w, bounds().h);
     const size_t last = n - 1;
 
     for (size_t i = 0; i < n; ++i) {
         Widget* c = children()[i].get();
+        // Hidden children are skipped entirely: they consume no edge space
+        // and keep no bounds (draw and hit test skip them too).
+        if (!c->visible) continue;
 
         // LastChildFill (WPF): the last child fills the remaining rect
         // regardless of any dock registration.
@@ -713,13 +764,13 @@ void DockPanel::layout_children() {
                 avail.w = std::max(0.0f, avail.w - ext - spacing_);
                 break;
             case Dock::Right:
-                avail.w = std::max(0.0f, avail.w - ext);
-                c->set_bounds(avail.x + avail.w, avail.y, ext,
-                              std::max(0.0f, avail.h));
-                if (spacing_ > 0.0f) {
-                    avail.x += spacing_;
-                    avail.w = std::max(0.0f, avail.w - spacing_);
-                }
+                // The strip hugs the right edge; the spacing is consumed on
+                // its inner (fill-facing) side, mirroring Left exactly. The
+                // old code moved avail.x instead, which left a dead band on
+                // the far side and a 0px gap between strip and fill.
+                c->set_bounds(avail.x + std::max(0.0f, avail.w) - ext,
+                              avail.y, ext, std::max(0.0f, avail.h));
+                avail.w = std::max(0.0f, avail.w - ext - spacing_);
                 break;
             case Dock::Top:
                 c->set_bounds(avail.x, avail.y, std::max(0.0f, avail.w), ext);
@@ -727,13 +778,12 @@ void DockPanel::layout_children() {
                 avail.h = std::max(0.0f, avail.h - ext - spacing_);
                 break;
             case Dock::Bottom:
-                avail.h = std::max(0.0f, avail.h - ext);
-                c->set_bounds(avail.x, avail.y + avail.h,
+                // Mirror of Top: strip at the bottom edge, spacing consumed
+                // on its inner (fill-facing) side.
+                c->set_bounds(avail.x,
+                              avail.y + std::max(0.0f, avail.h) - ext,
                               std::max(0.0f, avail.w), ext);
-                if (spacing_ > 0.0f) {
-                    avail.y += spacing_;
-                    avail.h = std::max(0.0f, avail.h - spacing_);
-                }
+                avail.h = std::max(0.0f, avail.h - ext - spacing_);
                 break;
         }
     }

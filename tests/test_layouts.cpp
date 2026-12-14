@@ -24,6 +24,18 @@ MouseEvent mouse(MouseEventType type, float x, float y) {
     ev.pos = {x, y};
     return ev;
 }
+
+// One full draw pass over the tree (headless RenderContext, same pattern as
+// test_list_view.cpp / test_components.cpp). Container draw() runs
+// relayout_if_needed, so this is what exercises deferred relayouts.
+void draw_all(WidgetRoot& root, float w = 800, float h = 600) {
+    render::Frame frame;
+    render::RenderContext rc(atlas());
+    root.set_bounds(0, 0, w, h);
+    rc.begin_frame(frame, w, h);
+    root.draw_tree(rc, Theme{}, false);
+    rc.end_frame();
+}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -598,4 +610,272 @@ TEST(DockPanelTest, SpacingSeparatesDockFromFill) {
     EXPECT_FLOAT_EQ(menu->bounds().h, 30.0f);
     EXPECT_FLOAT_EQ(content->bounds().y, 38.0f);
     EXPECT_FLOAT_EQ(content->bounds().h, 262.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: DockPanel must lay children out in LOCAL coordinates even when
+// the panel itself sits at a non-origin position (nested placement).
+// ---------------------------------------------------------------------------
+
+TEST(DockPanel, OffOriginChildrenUseLocalCoords) {
+    DockPanel dock;
+    dock.set_bounds(10, 20, 400, 300); // nested placement: offset origin
+    auto* menu = dock.add_child<Label>("menu");
+    auto* content = dock.add_child<Label>("content");
+    dock.set_dock(menu, DockPanel::Dock::Top);
+    dock.set_dock_extent(menu, 30.0f);
+    dock.layout_children();
+
+    // Children live in the panel's local space: the dock layout starts at
+    // the local origin (0, 0), not at the panel's own (10, 20) offset.
+    EXPECT_FLOAT_EQ(menu->bounds().x, 0.0f);
+    EXPECT_FLOAT_EQ(menu->bounds().y, 0.0f);
+    EXPECT_FLOAT_EQ(menu->bounds().w, 400.0f);
+    EXPECT_FLOAT_EQ(menu->bounds().h, 30.0f);
+
+    EXPECT_FLOAT_EQ(content->bounds().x, 0.0f);
+    EXPECT_FLOAT_EQ(content->bounds().y, 30.0f);
+    EXPECT_FLOAT_EQ(content->bounds().w, 400.0f);
+    EXPECT_FLOAT_EQ(content->bounds().h, 270.0f);
+
+    // Absolute coordinates fold the panel offset in exactly once.
+    EXPECT_FLOAT_EQ(menu->absolute_bounds().x, 10.0f);
+    EXPECT_FLOAT_EQ(menu->absolute_bounds().y, 20.0f);
+    EXPECT_FLOAT_EQ(content->absolute_bounds().x, 10.0f);
+    EXPECT_FLOAT_EQ(content->absolute_bounds().y, 50.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: spacing on Right/Bottom docks must sit between the strip and
+// the fill region, mirroring Left/Top (previously the gap landed on the
+// wrong side: 0px strip<->fill plus a dead band on the opposite side).
+// ---------------------------------------------------------------------------
+
+TEST(DockPanel, RightAndBottomSpacingSymmetric) {
+    DockPanel dock;
+    dock.set_bounds(0, 0, 400, 300);
+    dock.set_spacing(8.0f);
+    auto* menu = dock.add_child<Label>("menu");       // Top strip
+    auto* status = dock.add_child<Label>("status");   // Bottom strip
+    auto* side = dock.add_child<Label>("side");       // Right strip
+    auto* content = dock.add_child<Label>("content"); // fill (last child)
+    dock.set_dock(menu, DockPanel::Dock::Top);
+    dock.set_dock_extent(menu, 30.0f);
+    dock.set_dock(status, DockPanel::Dock::Bottom);
+    dock.set_dock_extent(status, 24.0f);
+    dock.set_dock(side, DockPanel::Dock::Right);
+    dock.set_dock_extent(side, 100.0f);
+    dock.layout_children();
+
+    EXPECT_FLOAT_EQ(menu->bounds().y, 0.0f);
+    EXPECT_FLOAT_EQ(menu->bounds().h, 30.0f);
+    EXPECT_FLOAT_EQ(status->bounds().y, 276.0f); // 300 - 24, hugs bottom
+    EXPECT_FLOAT_EQ(status->bounds().h, 24.0f);
+    EXPECT_FLOAT_EQ(side->bounds().x, 300.0f); // 400 - 100, hugs right
+    EXPECT_FLOAT_EQ(side->bounds().w, 100.0f);
+
+    // The fill region keeps a full `spacing` gap to every strip: top,
+    // bottom and right alike.
+    EXPECT_FLOAT_EQ(content->bounds().x, 0.0f);
+    EXPECT_FLOAT_EQ(content->bounds().y, 38.0f);   // 30 + 8
+    EXPECT_FLOAT_EQ(content->bounds().w, 292.0f);  // 400 - 100 - 8
+    EXPECT_FLOAT_EQ(content->bounds().h, 230.0f);  // 300 - 30 - 24 - 2*8
+    EXPECT_FLOAT_EQ(content->bounds().y - menu->bounds().bottom(), 8.0f);
+    EXPECT_FLOAT_EQ(status->bounds().y - content->bounds().bottom(), 8.0f);
+    EXPECT_FLOAT_EQ(side->bounds().x - content->bounds().right(), 8.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Structural changes after the first layout pass (add_child / add_owned /
+// place / set_child_width) must not be silently ignored: the next draw has
+// to relayout even when the container's bounds did not change.
+// ---------------------------------------------------------------------------
+
+TEST(StructuralChanges, AddChildAfterLayoutTriggersRelayout) {
+    // FormLayout: add_row after the first layout picks up on the next draw.
+    {
+        WidgetRoot root;
+        root.set_bounds(0, 0, 400, 300);
+        auto* form = root.add_child<FormLayout>();
+        form->set_bounds(0, 0, 400, 300);
+        form->set_padding(0);
+        form->set_label_width(100);
+        form->add_row(std::make_unique<Label>("Name"),
+                      std::make_unique<TextBox>());
+        form->layout_children(); // first layout pass
+
+        form->add_row(std::make_unique<Label>("Email"),
+                      std::make_unique<TextBox>());
+        ASSERT_EQ(form->row_count(), 2u);
+        // The new widgets have no bounds until a relayout runs.
+        EXPECT_FLOAT_EQ(form->children()[2]->bounds().w, 0.0f);
+
+        draw_all(root); // next draw must pick up the structural change
+
+        EXPECT_FLOAT_EQ(form->children()[2]->bounds().x, 0.0f);
+        EXPECT_FLOAT_EQ(form->children()[2]->bounds().y, 42.0f); // 32 + 10
+        EXPECT_FLOAT_EQ(form->children()[2]->bounds().w, 100.0f);
+        EXPECT_FLOAT_EQ(form->children()[3]->bounds().x, 110.0f);
+        EXPECT_FLOAT_EQ(form->children()[3]->bounds().w, 290.0f);
+        EXPECT_FLOAT_EQ(form->children()[3]->bounds().h, 32.0f);
+    }
+
+    // GridLayout: add_child + place after the first layout re-divides tracks.
+    {
+        WidgetRoot root;
+        root.set_bounds(0, 0, 400, 300);
+        auto* grid = root.add_child<GridLayout>(1, 2);
+        grid->set_bounds(0, 0, 400, 100);
+        grid->set_padding(0);
+        grid->set_spacing(0, 0);
+        auto* a = grid->add_child<Label>("a");
+        grid->layout_children();
+        // Sanity: 2 equal tracks -> a sits in column 0 at half width.
+        EXPECT_FLOAT_EQ(a->bounds().w, 200.0f);
+
+        auto* b = grid->add_child<Label>("b");
+        grid->place(b, 0, 1);
+        draw_all(root);
+
+        // b was picked up by the relayout and fills column 1.
+        EXPECT_FLOAT_EQ(a->bounds().w, 200.0f);
+        EXPECT_FLOAT_EQ(b->bounds().x, 200.0f);
+        EXPECT_FLOAT_EQ(b->bounds().w, 200.0f);
+        EXPECT_FLOAT_EQ(b->bounds().h, 100.0f);
+    }
+
+    // FlowLayout: add_child + set_child_width; no mutator forces a relayout
+    // eagerly here, only the next draw does.
+    {
+        WidgetRoot root;
+        root.set_bounds(0, 0, 400, 300);
+        auto* flow = root.add_child<FlowLayout>();
+        flow->set_bounds(0, 0, 400, 100);
+        flow->set_padding(0);
+        flow->set_spacing(0);
+        auto* a = flow->add_child<Label>("a");
+        a->set_bounds(0, 0, 100, 20);
+        flow->layout_children();
+        EXPECT_FLOAT_EQ(a->bounds().x, 0.0f);
+
+        auto* b = flow->add_child<Label>("b");
+        b->set_bounds(0, 0, 120, 20);
+        flow->set_child_width(1, 120.0f);
+
+        draw_all(root);
+
+        EXPECT_FLOAT_EQ(b->bounds().x, 100.0f); // sits right after a
+        EXPECT_FLOAT_EQ(b->bounds().w, 120.0f);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hidden children are excluded from layout: later children close the gap
+// instead of leaving a hole (draw/hit test already skip invisible children).
+// ---------------------------------------------------------------------------
+
+TEST(StructuralChanges, HiddenChildExcludedFromLayout) {
+    // Stack: hiding the middle child lets later children close the gap.
+    {
+        Stack stack;
+        stack.set_bounds(0, 0, 100, 200);
+        stack.set_padding(0);
+        stack.set_spacing(0);
+        stack.set_child_extent(40);
+        auto* a = stack.add_child<Label>("a");
+        auto* b = stack.add_child<Label>("b");
+        auto* c = stack.add_child<Label>("c");
+        stack.layout_children();
+        // Sanity: vertical stack with 40px extents -> a(0) b(40) c(80).
+        EXPECT_FLOAT_EQ(a->bounds().y, 0.0f);
+        EXPECT_FLOAT_EQ(b->bounds().y, 40.0f);
+        EXPECT_FLOAT_EQ(c->bounds().y, 80.0f);
+
+        b->visible = false;
+        stack.layout_children();
+
+        // c closes the gap: it sits directly below a.
+        EXPECT_FLOAT_EQ(a->bounds().y, 0.0f);
+        EXPECT_FLOAT_EQ(c->bounds().y, 40.0f);
+    }
+
+    // GridLayout: hiding the middle child leaves no hole; the children after
+    // it take the freed cells.
+    {
+        GridLayout grid(2, 2);
+        grid.set_bounds(0, 0, 200, 100);
+        grid.set_padding(0);
+        grid.set_spacing(0, 0);
+        auto* a = grid.add_child<Label>("a");
+        auto* b = grid.add_child<Label>("b");
+        auto* c = grid.add_child<Label>("c");
+        auto* d = grid.add_child<Label>("d");
+        grid.layout_children();
+        // Sanity: row-major 2x2 pack puts c on the second row (0, 50).
+        EXPECT_FLOAT_EQ(c->bounds().x, 0.0f);
+        EXPECT_FLOAT_EQ(c->bounds().y, 50.0f);
+
+        b->visible = false;
+        grid.layout_children();
+
+        // a keeps (0,0); c and d close the gap left by the hidden b.
+        EXPECT_FLOAT_EQ(a->bounds().x, 0.0f);
+        EXPECT_FLOAT_EQ(a->bounds().y, 0.0f);
+        EXPECT_FLOAT_EQ(c->bounds().x, 100.0f);
+        EXPECT_FLOAT_EQ(c->bounds().y, 0.0f);
+        EXPECT_FLOAT_EQ(d->bounds().x, 0.0f);
+        EXPECT_FLOAT_EQ(d->bounds().y, 50.0f);
+        EXPECT_FLOAT_EQ(c->bounds().w, 100.0f);
+        EXPECT_FLOAT_EQ(d->bounds().h, 50.0f);
+    }
+
+    // FlowLayout: same exclusion — the hidden child consumes no space.
+    {
+        FlowLayout flow;
+        flow.set_bounds(0, 0, 200, 100);
+        flow.set_padding(0);
+        flow.set_spacing(0);
+        auto* a = flow.add_child<Label>("a");
+        a->set_bounds(0, 0, 60, 20);
+        auto* b = flow.add_child<Label>("b");
+        b->set_bounds(0, 0, 60, 20);
+        auto* c = flow.add_child<Label>("c");
+        c->set_bounds(0, 0, 60, 20);
+        flow.layout_children();
+        EXPECT_FLOAT_EQ(c->bounds().x, 120.0f); // sanity: all on one row
+
+        b->visible = false;
+        flow.layout_children();
+
+        // a then c sit flush; no gap where b used to be.
+        EXPECT_FLOAT_EQ(a->bounds().x, 0.0f);
+        EXPECT_FLOAT_EQ(c->bounds().x, 60.0f);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression: SplitPane::set_sizes must apply immediately even when the
+// bounds did not change since the last layout.
+// ---------------------------------------------------------------------------
+
+TEST(SplitPane, SetSizesAfterLayoutAppliesImmediately) {
+    SplitPane pane;
+    pane.set_bounds(0, 0, 200, 100);
+    pane.add_child<Label>("a");
+    pane.add_child<Label>("b");
+    pane.layout_children(); // first layout: even 96/96 split
+    ASSERT_EQ(pane.sizes().size(), 2u);
+    EXPECT_FLOAT_EQ(pane.sizes()[0], 96.0f);
+
+    // Bounds unchanged: set_sizes must still take effect right away.
+    pane.set_sizes({60.0f, 132.0f});
+
+    EXPECT_FLOAT_EQ(pane.children()[0]->bounds().w, 60.0f);
+    EXPECT_FLOAT_EQ(pane.children()[1]->bounds().x, 68.0f);
+    EXPECT_FLOAT_EQ(pane.children()[1]->bounds().w, 132.0f);
+    // sizes() and the rendered bounds agree.
+    EXPECT_FLOAT_EQ(pane.sizes()[0], 60.0f);
+    EXPECT_FLOAT_EQ(pane.sizes()[1], 132.0f);
+    EXPECT_FLOAT_EQ(pane.children()[0]->bounds().w, pane.sizes()[0]);
+    EXPECT_FLOAT_EQ(pane.children()[1]->bounds().w, pane.sizes()[1]);
 }

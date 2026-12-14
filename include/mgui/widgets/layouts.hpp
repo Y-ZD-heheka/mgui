@@ -1,6 +1,7 @@
 // Container layouts: GridLayout, FlowLayout, FormLayout, AnchorLayout,
 // SplitPane (interactive), DockPanel.
-// All auto-relayout when their own bounds change (checked during draw), so
+// All auto-relayout when their own bounds change or their child structure
+// changes (add_child marks them dirty; both checked during draw), so
 // applications only need to set the container's bounds on resize.
 #pragma once
 
@@ -45,6 +46,10 @@ public:
     void layout_children();
     void draw(render::RenderContext& rc, const Theme& theme) override;
 
+    // Structural changes (add_child) invalidate the cached layout even when
+    // the container's own bounds did not change.
+    void on_child_added(Widget*) override { dirty_ = true; }
+
 private:
     struct Placement {
         size_t row = 0, col = 0;
@@ -60,6 +65,10 @@ private:
     // placements_[i] for child i; default-constructed = auto placement.
     std::vector<Placement> placements_;
     float last_w_ = -1.0f, last_h_ = -1.0f;
+    // Structural/registration changes must force a relayout even when the
+    // container's own bounds did not change since the last pass (same
+    // pattern as DockPanel::dirty_).
+    bool dirty_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -80,11 +89,16 @@ public:
     void layout_children();
     void draw(render::RenderContext& rc, const Theme& theme) override;
 
+    // Structural changes (add_child) invalidate the cached layout even when
+    // the container's own bounds did not change.
+    void on_child_added(Widget*) override { dirty_ = true; }
+
 private:
     void relayout_if_needed();
     float spacing_ = 8.0f, padding_ = 8.0f, child_h_ = 32.0f;
     std::vector<float> child_ws_;
     float last_w_ = -1.0f, last_h_ = -1.0f;
+    bool dirty_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -104,6 +118,10 @@ public:
     void layout_children();
     void draw(render::RenderContext& rc, const Theme& theme) override;
 
+    // add_row (via add_owned) invalidates the cached layout even when the
+    // container's own bounds did not change.
+    void on_child_added(Widget*) override { dirty_ = true; }
+
 private:
     void relayout_if_needed();
     struct Row {
@@ -117,6 +135,7 @@ private:
     float spacing_ = 10.0f;
     float padding_ = 8.0f;
     float last_w_ = -1.0f, last_h_ = -1.0f;
+    bool dirty_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -139,10 +158,15 @@ public:
     void layout_children();
     void draw(render::RenderContext& rc, const Theme& theme) override;
 
+    // Structural changes (add_child) invalidate the cached layout even when
+    // the container's own bounds did not change.
+    void on_child_added(Widget*) override { dirty_ = true; }
+
 private:
     void relayout_if_needed();
     std::vector<std::pair<Widget*, AnchorSpec>> anchors_;
     float last_w_ = -1.0f, last_h_ = -1.0f;
+    bool dirty_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -165,7 +189,11 @@ public:
 
     // Handle thickness in px (default 6). Handles are hit-tested with a 2px
     // padding around the drawn bar (same as ScrollView thumbs).
-    void set_handle_width(float px) { handle_w_ = px; relayout_if_needed(); }
+    void set_handle_width(float px) {
+        handle_w_ = px;
+        dirty_ = true;
+        relayout_if_needed();
+    }
 
     // Per-child minimum extent along the split axis. When collapsible (the
     // default) the effective minimum is 0, allowing the pane to be dragged
@@ -176,8 +204,9 @@ public:
     // 0 = the child never grows; unset = 1.
     void set_stretch(size_t i, float factor);
 
-    // Desired child extents in px. The sum is rescaled to the available
-    // space on the next layout; values are clamped by min extents.
+    // Desired child extents in px. Applied immediately (the sum is rescaled
+    // to the available space right away, even when the bounds did not
+    // change); values are clamped by min extents.
     void set_sizes(const std::vector<float>& px);
     // Current child extents after the latest layout (for persistence).
     const std::vector<float>& sizes() const { return sizes_; }
@@ -194,6 +223,10 @@ public:
     bool is_animating() const override { return !hover_t_.settled(); }
     CursorHint cursor_hint() const override;
     void draw(render::RenderContext& rc, const Theme& theme) override;
+
+    // Structural changes (add_child) invalidate the cached layout even when
+    // the pane's own bounds did not change.
+    void on_child_added(Widget*) override { dirty_ = true; }
 
 private:
     void relayout_if_needed();
@@ -224,6 +257,10 @@ private:
     Tween hover_t_; // 0 = idle, 1 = hovered (bar eases toward highlight)
 
     float last_w_ = -1.0f, last_h_ = -1.0f;
+    // Structural/state changes (add_child, set_sizes, set_handle_width) must
+    // force a relayout even when the bounds did not change since the last
+    // pass (same pattern as DockPanel::dirty_).
+    bool dirty_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -254,6 +291,10 @@ public:
     void layout_children();
     void draw(render::RenderContext& rc, const Theme& theme) override;
 
+    // Structural changes (add_child) invalidate the cached layout even when
+    // the panel's own bounds did not change.
+    void on_child_added(Widget*) override { dirty_ = true; }
+
 private:
     void relayout_if_needed();
     // Dock edges and fixed extents are stored independently so either can be
@@ -263,9 +304,10 @@ private:
     bool last_child_fill_ = true;
     float spacing_ = 0.0f;
     float last_w_ = -1.0f, last_h_ = -1.0f;
-    // Dock registration changes must force a relayout even when the panel's
-    // own bounds did not change since the last pass (relayout_if_needed
-    // otherwise only watches bounds and would keep a stale layout).
+    // Dock registration and child-structure changes must force a relayout
+    // even when the panel's own bounds did not change since the last pass
+    // (relayout_if_needed otherwise only watches bounds and would keep a
+    // stale layout).
     bool dirty_ = true;
 };
 
