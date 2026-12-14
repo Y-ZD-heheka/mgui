@@ -589,3 +589,121 @@ TEST(DisabledStyleTest, CheckboxLabelUsesTextDim) {
         EXPECT_TRUE(color_eq(off[i], theme.text_dim));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Stack auto-relayout: draw lays children out without a manual call, picks
+// up resize / add_child / visibility flips, hidden children take no space.
+// ---------------------------------------------------------------------------
+
+TEST(StackAutoRelayoutTest, StackRelayoutsOnResizeAndAddChild) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* stack = root.add_child<Stack>();
+    stack->set_bounds(10, 10, 300, 200);
+    stack->set_padding(10);
+    stack->set_spacing(5);
+    stack->set_child_extent(40);
+    auto* a = stack->add_child<Label>("a");
+    auto* b = stack->add_child<Label>("b");
+
+    // First draw lays the children out -- no manual layout_children() call.
+    draw_tree_frame(root, 400, 400, Theme{});
+    EXPECT_FLOAT_EQ(a->bounds().x, 10.0f);
+    EXPECT_FLOAT_EQ(a->bounds().y, 10.0f);
+    EXPECT_FLOAT_EQ(a->bounds().w, 280.0f); // 300 - 2*10
+    EXPECT_FLOAT_EQ(a->bounds().h, 40.0f);
+    EXPECT_FLOAT_EQ(b->bounds().y, 55.0f); // 10 + 40 + 5
+
+    // Resize plus a runtime add_child: the next draw picks both up.
+    stack->set_bounds(10, 10, 300, 300);
+    auto* c = stack->add_child<Label>("c");
+    draw_tree_frame(root, 400, 400, Theme{});
+    EXPECT_FLOAT_EQ(c->bounds().y, 100.0f); // 10 + 2*(40 + 5)
+    EXPECT_FLOAT_EQ(c->bounds().w, 280.0f);
+
+    // A hidden child takes no space: the later children close the gap.
+    a->visible = false;
+    draw_tree_frame(root, 400, 400, Theme{});
+    EXPECT_FLOAT_EQ(b->bounds().y, 10.0f);
+    EXPECT_FLOAT_EQ(c->bounds().y, 55.0f);
+
+    // Showing it again restores the layout on the next draw.
+    a->visible = true;
+    draw_tree_frame(root, 400, 400, Theme{});
+    EXPECT_FLOAT_EQ(a->bounds().y, 10.0f);
+    EXPECT_FLOAT_EQ(b->bounds().y, 55.0f);
+    EXPECT_FLOAT_EQ(c->bounds().y, 100.0f);
+
+    // auto_size splits among the VISIBLE children only: a hidden child must
+    // neither shrink the extent nor add a phantom spacing slot.
+    WidgetRoot root2;
+    root2.set_bounds(0, 0, 200, 200);
+    auto* s2 = root2.add_child<Stack>();
+    s2->set_bounds(0, 0, 200, 200);
+    s2->set_padding(10);
+    s2->set_spacing(5);
+    s2->set_auto_size(true);
+    auto* x = s2->add_child<Label>("x");
+    auto* y = s2->add_child<Label>("y");
+    auto* z = s2->add_child<Label>("z");
+    y->visible = false;
+    draw_tree_frame(root2, 200, 200, Theme{});
+    // 2 visible children: extent = (200 - 20 - 5) / 2 = 87.5
+    EXPECT_NEAR(x->bounds().y, 10.0f, 0.01f);
+    EXPECT_NEAR(x->bounds().h, 87.5f, 0.01f);
+    EXPECT_NEAR(z->bounds().y, 102.5f, 0.01f); // 10 + 87.5 + 5
+    EXPECT_NEAR(z->bounds().h, 87.5f, 0.01f);
+}
+
+// ---------------------------------------------------------------------------
+// CJK / non-ASCII measurement: text_width() must equal the pen advance
+// text() applies (the old per-byte billing charged a 3-byte codepoint
+// three times).
+// ---------------------------------------------------------------------------
+
+TEST(CJKTextTest, CJKTextWidthMatchesPenAdvance) {
+    const FontAtlas& a = theme_atlas();
+    ASSERT_TRUE(a.valid());
+
+    Frame frame;
+    RenderContext rc(a);
+    rc.begin_frame(frame, 400, 100);
+    // 'A' + U+4E2D (CJK, 3 UTF-8 bytes, outside the atlas range) + 'A'.
+    const std::string s = "A中A";
+    const float base_x = 10.0f;
+    rc.text(s, base_x, 50.0f, {255, 255, 255, 255});
+    rc.end_frame();
+
+    // Pen model: in-atlas codepoints bill their glyph advance, anything
+    // else half the pixel size (the atlas covers ASCII 32..126 only).
+    const float half = 0.5f * a.pixel_size();
+    const float adv_a = a.glyph('A').advance;
+    EXPECT_FLOAT_EQ(rc.text_width(s), adv_a + half + adv_a);
+    EXPECT_FLOAT_EQ(rc.text_width("A"), adv_a);
+    EXPECT_FLOAT_EQ(rc.text_width("中"), half);
+    EXPECT_FLOAT_EQ(rc.text_width("你好世界"), 4.0f * half);
+    // ASCII regression: per-character billing == the old per-byte one.
+    EXPECT_FLOAT_EQ(rc.text_width("Hello"),
+                    a.glyph('H').advance + a.glyph('e').advance +
+                        a.glyph('l').advance + a.glyph('l').advance +
+                        a.glyph('o').advance);
+
+    // Measured width == drawn width: the emitted glyph quads show where the
+    // pen actually landed. "A中A" emits exactly two 'A' glyphs (the CJK
+    // codepoint draws nothing but advances the pen); the second one sits at
+    // base_x + adv('A') + half, i.e. the measured prefix width of "A中".
+    std::vector<const Quad*> glyphs;
+    for (const auto& q : frame.quads) {
+        if (q.texture == TextureSlot::Atlas) glyphs.push_back(&q);
+    }
+    ASSERT_EQ(glyphs.size(), 2u);
+    EXPECT_FLOAT_EQ(glyphs[0]->x, base_x);
+    EXPECT_FLOAT_EQ(glyphs[1]->x, base_x + adv_a + half);
+    EXPECT_FLOAT_EQ(rc.text_width("A中"), glyphs[1]->x - base_x);
+    // The full pen advance (last glyph start + its advance) == text_width.
+    EXPECT_FLOAT_EQ(rc.text_width(s), (glyphs[1]->x - base_x) + adv_a);
+
+    // Label's atlas-based measurement uses the same per-codepoint model.
+    Label lbl("A中A");
+    EXPECT_FLOAT_EQ(lbl.text_width_for(a), rc.text_width(s));
+}

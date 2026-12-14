@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <memory>
 
 using namespace mgui;
@@ -441,4 +442,246 @@ TEST(DialogStyleTest, LightThemeScrimDiffers) {
         }
     }
     EXPECT_TRUE(found) << "light-theme scrim (alpha 90) not emitted";
+}
+
+// ---------------------------------------------------------------------------
+// Interaction / lifecycle correctness (modal focus+capture+tooltip gating,
+// hidden-ancestor overlays, popup hover, theme-aware TextBox hit origin)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Draws the tree into a fresh frame and returns it (draw_all discards it).
+render::Frame draw_frame(WidgetRoot& root, float w, float h,
+                         const Theme& t = Theme{}) {
+    render::Frame frame;
+    render::RenderContext rc(atlas());
+    root.set_bounds(0, 0, w, h);
+    rc.begin_frame(frame, w, h);
+    root.draw_tree(rc, t, false);
+    rc.end_frame();
+    return frame;
+}
+
+bool same_color(render::Color a, render::Color b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+} // namespace
+
+TEST(CloseModalFocusTest, CloseModalViaButtonClearsFocus) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    int ok_clicks = 0;
+    auto* dialog = root.add_child<Dialog>("Confirm");
+    dialog->set_bounds(0, 0, 400, 300);
+    dialog->set_panel_size(200, 100);
+    auto* ok = dialog->panel()->add_child<Button>("OK", [&ok_clicks, &root, &dialog] {
+        ok_clicks++;
+        root.close_modal();
+        dialog->visible = false;
+    });
+    ok->set_bounds(60, 40, 80, 30); // panel-local
+    dialog->set_default_button(ok);
+    root.open_modal(dialog);
+    draw_all(root); // lay out the centered panel
+
+    // Click OK: panel centered at (100,100), button abs (160,140)-(240,170).
+    root.dispatch_mouse(mouse(MouseEventType::Down, 190, 155));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 190, 155));
+    ASSERT_EQ(ok_clicks, 1);
+    EXPECT_EQ(root.modal(), nullptr);
+
+    // close_modal must drop focus: nothing may linger inside the hidden
+    // dialog (previously the OK button stayed focused).
+    EXPECT_EQ(root.focused_widget(), nullptr);
+    EXPECT_FALSE(ok->focused);
+
+    // Enter must not re-trigger the hidden dialog's default button. Without
+    // the fix the stale focus bubbles through the hidden dialog into
+    // Dialog::on_key and fires the click a second time (ok_clicks == 2).
+    KeyEvent enter;
+    enter.key = Key::Enter;
+    enter.down = true;
+    root.dispatch_key(enter);
+    EXPECT_EQ(ok_clicks, 1);
+
+    // Characters are gated the same way.
+    root.dispatch_char('x');
+    EXPECT_EQ(ok_clicks, 1);
+}
+
+TEST(ModalGateTest, ModalBlocksMouseCaptureAndTooltip) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* slider = root.add_child<Slider>(0.0f, nullptr);
+    slider->set_bounds(0, 100, 200, 20);
+    auto* tip_btn = root.add_child<Button>("tip", [] {});
+    tip_btn->set_bounds(250, 100, 100, 40);
+    tip_btn->tooltip = "a hint";
+    auto* dialog = root.add_child<Dialog>("m");
+    dialog->set_bounds(0, 0, 400, 300);
+    dialog->set_panel_size(200, 100);
+    dialog->visible = false; // only shown while the modal is open
+
+    // --- Tooltip armed on a widget the modal will cover ---
+    root.dispatch_mouse(mouse(MouseEventType::Move, 300, 120)); // over tip_btn
+    root.update(0.2f);
+    root.update(0.4f);
+    root.update(0.2f); // dwell 0.6 >= 0.5
+    ASSERT_EQ(root.tooltip_widget(), tip_btn); // sanity: shows pre-modal
+
+    const Theme theme;
+    // Open the modal WITHOUT moving the mouse. draw_tree must not paint the
+    // stale bubble above the scrim (gate repeated at draw time), and the
+    // next update must clear the armed tooltip.
+    dialog->visible = true;
+    root.open_modal(dialog);
+    render::Frame f_draw = draw_frame(root, 400, 300, theme);
+    for (const auto& q : f_draw.quads) {
+        EXPECT_FALSE(same_color(q.color, theme.tooltip_bg))
+            << "tooltip bubble drawn above the modal scrim";
+    }
+    root.update(0.1f);
+    EXPECT_EQ(root.tooltip_widget(), nullptr);
+    render::Frame f_after = draw_frame(root, 400, 300, theme);
+    for (const auto& q : f_after.quads) {
+        EXPECT_FALSE(same_color(q.color, theme.tooltip_bg));
+    }
+
+    // --- Mouse capture is dropped when the modal opens mid-drag ---
+    root.close_modal();
+    dialog->visible = false; // app hides the dialog when closing the modal
+    root.dispatch_mouse(mouse(MouseEventType::Down, 40, 110)); // slider -> 0.2
+    ASSERT_NEAR(slider->value(), 0.2f, 0.001f);
+    root.dispatch_mouse(mouse(MouseEventType::Move, 160, 110)); // drag -> 0.8
+    ASSERT_NEAR(slider->value(), 0.8f, 0.001f);
+
+    dialog->visible = true;
+    root.open_modal(dialog); // mid-drag: capture must be released
+    root.dispatch_mouse(mouse(MouseEventType::Move, 100, 110));
+    EXPECT_NEAR(slider->value(), 0.8f, 0.001f)
+        << "captured slider still driven from behind the modal";
+    root.dispatch_mouse(mouse(MouseEventType::Move, 60, 110));
+    EXPECT_NEAR(slider->value(), 0.8f, 0.001f);
+}
+
+TEST(HiddenAncestorOverlayTest, HiddenAncestorHidesOverlay) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* host = root.add_child<Widget>();
+    host->set_bounds(0, 0, 200, 200);
+    auto* combo = host->add_child<ComboBox>(
+        std::vector<std::string>{"alpha", "beta"});
+    combo->set_bounds(10, 10, 120, 30);
+    combo->open(true); // programmatic: no focus/capture side effects
+
+    // Popup lands below the combo: combo abs (10,10,120,30) -> popup
+    // abs (10, 44, w, 2*28+8). A point over the popup's first row.
+    const Vec2 over_popup{20.0f, 44.0f + 4.0f + 10.0f};
+
+    // Sanity: with the host visible the popup wins the hit test and draws.
+    render::Frame f_open = draw_frame(root, 400, 400);
+    ASSERT_FALSE(f_open.quads.empty());
+    Widget* hit = root.find_interactive(over_popup);
+    ASSERT_NE(hit, nullptr);
+    EXPECT_TRUE(hit->overlay) << "popup should be hit while host is visible";
+
+    // Hide the host: the popup's ancestor chain is now invisible.
+    host->visible = false;
+
+    // Hit test must skip the popup (falls back to the root, not an overlay).
+    Widget* hit2 = root.find_interactive(over_popup);
+    EXPECT_NE(hit2, hit);
+    EXPECT_FALSE(hit2 != nullptr && hit2->overlay)
+        << "popup of a hidden host must not be hit-testable";
+
+    // Draw must not emit the popup's quads: the host subtree is skipped and
+    // the flat overlay pass respects the ancestor chain, leaving nothing.
+    render::Frame f_hidden = draw_frame(root, 400, 400);
+    EXPECT_TRUE(f_hidden.quads.empty())
+        << "popup of a hidden host must not be drawn";
+}
+
+TEST(PopupHoverTest, PopupHoverRowClearedWhenCursorLeaves) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* combo = root.add_child<ComboBox>(
+        std::vector<std::string>{"alpha", "beta"});
+    combo->set_bounds(20, 20, 160, 30);
+    combo->open(true);
+    draw_frame(root, 400, 400); // lay out the popup
+
+    // Popup abs = (20, 54, w, 64); row 1 hover rect = (22, 86, w-4, 28).
+    // Row 0 is the selected row (accent), so (22,86,Solid,28) is unique to
+    // the row-1 hover highlight.
+    const auto row1_hover = [](const render::Frame& f) {
+        int n = 0;
+        for (const auto& q : f.quads) {
+            if (q.texture == render::TextureSlot::Solid &&
+                std::abs(q.x - 22.0f) < 0.5f && std::abs(q.y - 86.0f) < 0.5f &&
+                std::abs(q.h - ComboBox::kRowHeight) < 0.5f) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    // Hover row 1 -> highlight fades in.
+    root.dispatch_mouse(mouse(MouseEventType::Move, 30.0f, 95.0f));
+    for (int i = 0; i < 5; ++i) root.update(0.05f);
+    ASSERT_GE(row1_hover(draw_frame(root, 400, 400)), 1)
+        << "row-1 hover highlight should be drawn while hovered";
+
+    // Move back onto the combo header: the popup stays open, but the cursor
+    // is no longer over it. The root's hover target is now the combo, so
+    // on_update must reset hover_row_ and the highlight must fade out.
+    root.dispatch_mouse(mouse(MouseEventType::Move, 30.0f, 35.0f));
+    for (int i = 0; i < 40; ++i) root.update(0.05f);
+    EXPECT_EQ(row1_hover(draw_frame(root, 400, 400)), 0)
+        << "stale row hover after the cursor left the popup";
+
+    // Reopen after a close must not flash the previous highlight either.
+    combo->open(false);
+    root.update(0.05f);
+    combo->open(true);
+    for (int i = 0; i < 5; ++i) root.update(0.05f);
+    EXPECT_EQ(row1_hover(draw_frame(root, 400, 400)), 0);
+}
+
+TEST(TextBoxPaddingTest, ClickOriginFollowsThemePadding) {
+    const auto& a = atlas();
+    ASSERT_TRUE(a.valid());
+    const float advM = a.glyph('M').advance;
+    ASSERT_GT(advM, 8.0f) << "test relies on the padding gap being meaningful";
+
+    Theme theme;
+    theme.padding_small = 16.0f; // non-default (default 8)
+
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 100);
+    auto* box = root.add_child<TextBox>();
+    box->set_bounds(0, 0, 200, 30);
+    box->set_text("MM");
+
+    // Draw once: captures the prefix widths and the theme padding origin
+    // (slot 0) that the hit path reads.
+    render::Frame f = draw_frame(root, 400, 100, theme);
+    // The text is drawn from x = padding_small (16), not the old 8.
+    float first_glyph_x = -1.0f;
+    for (const auto& q : f.quads) {
+        if (q.texture == render::TextureSlot::Atlas) {
+            first_glyph_x = q.x;
+            break;
+        }
+    }
+    ASSERT_GE(first_glyph_x, 0.0f);
+    EXPECT_FLOAT_EQ(first_glyph_x, theme.padding_small);
+
+    // Click 2px before the end of the first 'M', measured from the true
+    // origin (16). The caret must land at codepoint 0. With the old
+    // hardcoded 8px origin the same click measures from 8 and lands at 1.
+    const float click_x = theme.padding_small + advM - 2.0f;
+    root.dispatch_mouse(mouse(MouseEventType::Down, click_x, 15.0f));
+    EXPECT_EQ(box->caret(), 0u);
 }

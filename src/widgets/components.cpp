@@ -152,7 +152,10 @@ void TextBox::rebuild_offsets() {
         offsets_.push_back(std::min(i, text_.size()));
     }
     if (offsets_.size() < 2) offsets_.push_back(text_.size());
-    prefix_widths_.assign(cp_count() + 1, 0.0f);
+    // Cache layout: slot 0 holds the text-origin offset (theme.padding_small,
+    // captured during draw so the hit path can use it without theme
+    // access), slot i + 1 the width of the prefix ending at codepoint i.
+    prefix_widths_.assign(cp_count() + 2, 0.0f);
     prefix_widths_valid_ = false;
 }
 
@@ -216,14 +219,15 @@ void TextBox::paste() {
 
 // Width of the text prefix ending at codepoint `cp`, measured once per draw.
 float TextBox::prefix_width(size_t cp) const {
-    if (cp >= prefix_widths_.size()) return 0.0f;
-    return prefix_widths_[cp];
+    const size_t slot = cp + 1; // slot 0 holds the padding, not a width
+    if (slot >= prefix_widths_.size()) return 0.0f;
+    return prefix_widths_[slot];
 }
 
 void TextBox::measure_prefixes(render::RenderContext& rc) const {
     if (prefix_widths_valid_) return;
     for (size_t i = 0; i <= cp_count(); ++i) {
-        prefix_widths_[i] = rc.text_width(text_.substr(0, byte_of(i)));
+        prefix_widths_[i + 1] = rc.text_width(text_.substr(0, byte_of(i)));
     }
     prefix_widths_valid_ = true;
 }
@@ -237,9 +241,17 @@ void TextBox::draw(render::RenderContext& rc, const Theme& theme) {
     // itself stays panel-colored (E3).
     Widget::draw_outline(rc, r, theme.panel_border, theme.border_width);
 
-    measure_prefixes(rc);
-
     const float pad = theme.padding_small;
+    // Keep the hit path in sync with the theme: slot 0 caches the text
+    // origin offset for on_mouse (which has no theme access). The prefix
+    // widths themselves stay relative to the origin, so they survive bounds
+    // changes; only this one theme value needs the draw-time capture.
+    if (prefix_widths_.size() != cp_count() + 2) {
+        prefix_widths_.assign(cp_count() + 2, 0.0f);
+        prefix_widths_valid_ = false;
+    }
+    prefix_widths_[0] = pad;
+    measure_prefixes(rc);
     const float baseline = r.center_y() + theme.font_size * 0.35f;
     const float text_x = r.x + pad;
 
@@ -272,7 +284,13 @@ void TextBox::draw(render::RenderContext& rc, const Theme& theme) {
 bool TextBox::on_mouse(const MouseEvent& ev) {
     if (ev.type != MouseEventType::Down) return false;
     RectF r = absolute_bounds();
-    float text_x = r.x + 8.0f;
+    // The caret hit test measures from the same origin the text is drawn
+    // at: slot 0 caches theme.padding_small during draw (the hit path has
+    // no theme access -- same capture pattern as the popups' row insets).
+    // Before the first measurement fall back to the historical 8px origin.
+    const bool measured = prefix_widths_valid_ &&
+                          prefix_widths_.size() == cp_count() + 2;
+    const float text_x = r.x + (measured ? prefix_widths_[0] : 8.0f);
     float x = ev.pos.x - text_x;
     size_t cp = 0;
     for (size_t i = 0; i <= cp_count(); ++i) {
@@ -657,9 +675,25 @@ void ComboPopup::draw(render::RenderContext& rc, const Theme& theme) {
 
 void ComboPopup::on_update(float dt) {
     sync_row_tweens();
-    // A hidden popup receives no mouse events: drop any stale row hover so
-    // reopening does not flash the previous highlight.
-    if (!visible) hover_row_ = static_cast<size_t>(-1);
+    if (!visible) {
+        // A hidden popup receives no mouse events: drop any stale row hover
+        // so reopening does not flash the previous highlight.
+        hover_row_ = static_cast<size_t>(-1);
+    } else {
+        // The cursor may leave the popup without sending another Move (e.g.
+        // onto an overlapping sibling or off-widget): drop the row hover
+        // when the root's hover target is no longer this popup (same
+        // pattern as the ScrollView thumbs / SplitPane handles).
+        Widget* top = this;
+        while (top->parent) top = top->parent;
+        if (auto* root = dynamic_cast<WidgetRoot*>(top)) {
+            bool over = false;
+            for (Widget* w = root->hovered_widget(); w; w = w->parent) {
+                if (w == this) { over = true; break; }
+            }
+            if (!over) hover_row_ = static_cast<size_t>(-1);
+        }
+    }
     const float ms = root_motion_scale();
     for (size_t i = 0; i < row_tweens_.size(); ++i) {
         row_tweens_[i].speed = 14.0f * ms;
@@ -833,7 +867,13 @@ bool Tabs::is_animating() const {
 
 void MenuBar::add_menu(std::string title, std::vector<Item> items) {
     menus_.push_back({std::move(title), std::move(items)});
+    // menu_widths_ layout: [0 .. menus_.size()-1] per-menu widths (filled
+    // during draw), plus a trailing sentinel slot holding the content origin
+    // (theme.padding_small) for on_mouse's hit bands -- it has no theme
+    // access, so the value is captured during draw (-1 = not drawn yet).
+    if (!menu_widths_.empty()) menu_widths_.pop_back();
     menu_widths_.resize(menus_.size(), 0.0f);
+    menu_widths_.push_back(-1.0f);
     request_invalidate();
 }
 
@@ -871,6 +911,9 @@ void MenuBar::draw(render::RenderContext& rc, const Theme& theme) {
                 r.y + kBarHeight * 0.5f + theme.font_size * 0.35f, theme.text);
         x += tw;
     }
+    // Sentinel slot: content origin for on_mouse's hit bands, refreshed
+    // every draw so theme changes propagate (see add_menu).
+    if (!menu_widths_.empty()) menu_widths_.back() = theme.padding_small;
 
     if (popup_ && popup_->visible && open_menu_ < menus_.size()) {
         const Menu& m = menus_[open_menu_];
@@ -902,13 +945,28 @@ bool MenuBar::on_mouse(const MouseEvent& ev) {
         // Clicks on the bar area only; outside handled by root popup closing.
         return false;
     }
-    float x = r.x + 8.0f;
+    // The hit bands start where the titles are drawn: the content origin
+    // (theme.padding_small) is captured into the sentinel slot during draw.
+    // Before the first draw fall back to the historical 8px origin.
+    float start = 8.0f;
+    if (!menu_widths_.empty() && menu_widths_.back() >= 0.0f) {
+        start = menu_widths_.back();
+    }
+    float x = r.x + start;
     for (size_t i = 0; i < menus_.size(); ++i) {
         // Widths are measured during draw; before the first frame fall back
-        // to a per-character estimate.
-        float tw = menu_widths_[i] != 0.0f
-                       ? menu_widths_[i]
-                       : static_cast<float>(menus_[i].title.size()) * 8.0f + 16.0f;
+        // to a per-codepoint estimate (title.size() bills bytes, which would
+        // measure a CJK title several times too wide).
+        float tw = menu_widths_[i];
+        if (tw == 0.0f) {
+            float est = 0.0f;
+            for (size_t k = 0; k < menus_[i].title.size();) {
+                k += static_cast<size_t>(
+                    utf8_seq_len(static_cast<unsigned char>(menus_[i].title[k])));
+                est += 8.0f;
+            }
+            tw = est + 16.0f;
+        }
         if (ev.pos.x >= x && ev.pos.x < x + tw) {
             if (open_menu_ == i) close_menu();
             else open_menu(i);
@@ -955,8 +1013,25 @@ void MenuBar::Popup::draw(render::RenderContext& rc, const Theme& theme) {
 
 void MenuBar::Popup::on_update(float dt) {
     sync_row_tweens();
-    // A hidden popup receives no mouse events: drop any stale row hover.
-    if (!visible) hover_row_ = static_cast<size_t>(-1);
+    if (!visible) {
+        // A hidden popup receives no mouse events: drop any stale row hover
+        // so reopening does not flash the previous highlight.
+        hover_row_ = static_cast<size_t>(-1);
+    } else {
+        // The cursor may leave the popup without sending another Move (e.g.
+        // onto an overlapping sibling or off-widget): drop the row hover
+        // when the root's hover target is no longer this popup (same
+        // pattern as the ScrollView thumbs / SplitPane handles).
+        Widget* top = this;
+        while (top->parent) top = top->parent;
+        if (auto* root = dynamic_cast<WidgetRoot*>(top)) {
+            bool over = false;
+            for (Widget* w = root->hovered_widget(); w; w = w->parent) {
+                if (w == this) { over = true; break; }
+            }
+            if (!over) hover_row_ = static_cast<size_t>(-1);
+        }
+    }
     const float ms = root_motion_scale();
     for (size_t i = 0; i < row_tweens_.size(); ++i) {
         row_tweens_[i].speed = 14.0f * ms;

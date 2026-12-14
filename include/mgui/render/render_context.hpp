@@ -119,17 +119,48 @@ public:
         }
     }
 
-    float text_width(std::string_view utf8, float scale = 1.0f) const {
-        if (!atlas_ || !atlas_->valid()) return 0.0f;
+    // Shared advance model: codepoints inside the baked atlas range (ASCII
+    // 32..126) bill their glyph advance, any other codepoint bills half the
+    // pixel size (the atlas covers ASCII only). text_width() delegates here
+    // and text()'s pen loop follows the same rules, so measurement and
+    // drawing cannot diverge. The old per-byte billing made text_width()
+    // diverge from text()'s pen: a 3-byte CJK codepoint advanced the pen
+    // once while measurement charged it three times. Lone out-of-range
+    // bytes bill nothing, mirroring text()'s pen, which skips them
+    // without advancing.
+    static float measure_text(std::string_view utf8, const FontAtlas& atlas,
+                              float scale = 1.0f) {
+        if (!atlas.valid()) return 0.0f;
         float total = 0.0f;
-        for (unsigned char c : utf8) {
+        size_t i = 0;
+        while (i < utf8.size()) {
+            unsigned char c = static_cast<unsigned char>(utf8[i]);
+            size_t seq_len = utf8_seq_len(c);
+            if (seq_len > 1 && i + seq_len <= utf8.size()) {
+                uint32_t cp = decode_utf8(utf8.substr(i, seq_len));
+                i += seq_len;
+                if (cp >= FontAtlas::kFirstChar && cp <= FontAtlas::kLastChar) {
+                    total += atlas.glyph(static_cast<char32_t>(cp)).advance *
+                             scale;
+                } else {
+                    total += atlas.pixel_size() * 0.5f * scale;
+                }
+                continue;
+            }
+            i += 1;
             if (c >= FontAtlas::kFirstChar && c <= FontAtlas::kLastChar) {
-                total += atlas_->glyph(c).advance * scale;
-            } else {
-                total += atlas_->pixel_size() * 0.5f * scale;
+                total += atlas.glyph(static_cast<char32_t>(c)).advance * scale;
             }
         }
         return total;
+    }
+
+    // Measured width of `utf8` -- must equal the pen advance text() applies
+    // to the same string (widgets position text with one and lay out with
+    // the other; any divergence desyncs centering and hit tests).
+    float text_width(std::string_view utf8, float scale = 1.0f) const {
+        if (!atlas_ || !atlas_->valid()) return 0.0f;
+        return measure_text(utf8, *atlas_, scale);
     }
 
     void push_clip(float x, float y, float w, float h) {

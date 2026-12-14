@@ -7,6 +7,23 @@
 
 namespace mgui::widgets {
 
+namespace {
+
+// A widget is effectively visible only when it AND every ancestor up to the
+// root are visible. The recursive draw path and the find_at recursion enforce
+// that per level; the flat overlay passes (draw_tree's topmost pass,
+// find_interactive's overlay collection) and direct find_at calls on
+// subtrees must check the whole chain explicitly, so a hidden host also
+// hides its popups/menus.
+bool chain_visible(const Widget* w) {
+    for (const Widget* p = w; p; p = p->parent) {
+        if (!p->visible) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Color helpers
 // ---------------------------------------------------------------------------
@@ -71,7 +88,12 @@ void Widget::for_each_descendant(const std::function<void(Widget&)>& fn) const {
 }
 
 Widget* Widget::find_at(Vec2 point_abs) const {
-    if (!visible || !enabled) return nullptr;
+    // Hit-testable means visible AND the whole parent chain visible: the
+    // recursion from the root enforced that per level, but find_at is also
+    // called directly on subtrees and overlays are hit-tested in a flat
+    // pass, so the chain is checked here (a hidden ancestor hides the
+    // subtree).
+    if (!chain_visible(this) || !enabled) return nullptr;
     if (!absolute_bounds().contains(point_abs)) return nullptr;
     // Deepest, topmost (last-drawn) child wins. Overlay children are handled
     // by WidgetRoot::find_interactive, not here.
@@ -191,7 +213,10 @@ Widget* WidgetRoot::find_interactive(Vec2 point_abs) const {
     // in reverse draw order.
     std::vector<Widget*> overlays;
     for_each_descendant([&](Widget& w) {
-        if (w.overlay && w.visible) overlays.push_back(&w);
+        // Overlays are collected in a flat pass, so the parent-chain
+        // visibility the recursive draw path enforces per level must be
+        // checked here explicitly: a hidden host hides its popups.
+        if (w.overlay && chain_visible(&w)) overlays.push_back(&w);
     });
     for (auto it = overlays.rbegin(); it != overlays.rend(); ++it) {
         if (Widget* w = (*it)->find_at(point_abs)) return w;
@@ -309,6 +334,10 @@ bool WidgetRoot::dispatch_key(const KeyEvent& ev) {
     } else {
         target = focused_ ? focused_ : this;
     }
+    // Never route into a hidden subtree: a stale focus (e.g. a button of a
+    // dialog that was closed without clearing focus) would bubble through
+    // the hidden dialog and re-trigger it (Dialog::on_key handles Enter).
+    if (!chain_visible(target)) target = this;
     for (Widget* w = target; w; w = w->parent) {
         if (w->on_key(ev)) return true;
     }
@@ -323,6 +352,8 @@ bool WidgetRoot::dispatch_char(uint32_t codepoint) {
     } else {
         target = focused_ ? focused_ : this;
     }
+    // Same hidden-subtree gate as dispatch_key.
+    if (!chain_visible(target)) target = this;
     for (Widget* w = target; w; w = w->parent) {
         if (w->on_char(codepoint)) return true;
     }
@@ -333,13 +364,19 @@ void WidgetRoot::update(float dt) {
     on_update(dt);
     for_each_descendant([dt](Widget& w) { w.on_update(dt); });
 
-    // Tooltip dwell: show after half a second of steady hover.
-    if (hovered_ && !hovered_->tooltip.empty()) {
-        if (hovered_ == tooltip_candidate_) {
+    // Tooltip dwell: show after half a second of steady hover. With a modal
+    // open, hover state from behind the modal is stale (the mouse may not
+    // have moved since it opened): only widgets inside the modal subtree
+    // may arm or keep a tooltip; outside hover clears everything so no
+    // bubble floats above the scrim.
+    Widget* hover = hovered_;
+    if (modal_ && !is_within_widget(hover, modal_)) hover = nullptr;
+    if (hover && !hover->tooltip.empty()) {
+        if (hover == tooltip_candidate_) {
             tooltip_dwell_ += dt;
-            if (tooltip_dwell_ >= 0.5f) tooltip_shown_ = hovered_;
+            if (tooltip_dwell_ >= 0.5f) tooltip_shown_ = hover;
         } else {
-            tooltip_candidate_ = hovered_;
+            tooltip_candidate_ = hover;
             tooltip_dwell_ = 0.0f;
         }
     } else {
@@ -367,15 +404,24 @@ void WidgetRoot::draw_tree(render::RenderContext& rc, const Theme& theme,
     // Topmost pass: popups, menus, dialogs, and anything else marked overlay.
     std::vector<Widget*> overlays;
     for_each_descendant([&](Widget& w) {
-        if (w.overlay && w.visible) overlays.push_back(&w);
+        // Flat pass: check the whole parent chain, not just the overlay's
+        // own flag -- a hidden host hides its popups (same rule as the
+        // recursive draw path).
+        if (w.overlay && chain_visible(&w)) overlays.push_back(&w);
     });
     for (Widget* w : overlays) {
         w->draw(rc, theme);
         if (debug) draw_outline(rc, w->absolute_bounds(), {255, 80, 80, 200});
     }
 
-    // Tooltip bubble last so it sits above everything.
-    if (tooltip_shown_ && !tooltip_shown_->tooltip.empty()) {
+    // Tooltip bubble last so it sits above everything. With a modal open the
+    // bubble is only valid while it belongs to the modal subtree: update()
+    // clears stale state, but draw_tree can run without an intervening
+    // update(), so the gate is repeated here.
+    const bool tooltip_ok =
+        tooltip_shown_ && !tooltip_shown_->tooltip.empty() &&
+        (!modal_ || is_within_widget(tooltip_shown_, modal_));
+    if (tooltip_ok) {
         const float tw = rc.text_width(tooltip_shown_->tooltip);
         float x = last_mouse_.x + 14.0f;
         float y = last_mouse_.y + 18.0f;
@@ -391,6 +437,11 @@ void WidgetRoot::draw_tree(render::RenderContext& rc, const Theme& theme,
 }
 
 void WidgetRoot::open_modal(Widget* modal) {
+    // A modal opening mid-drag must not leave mouse capture driving the
+    // captured widget from behind the modal: dispatch_mouse's modal gate
+    // checks the widget under the mouse, but the capture path bypasses it
+    // (the capture target wins), so drop the capture here.
+    capture_ = nullptr;
     modal_ = modal;
     if (modal && !modal->overlay) modal->overlay = true;
     request_invalidate();
@@ -398,6 +449,12 @@ void WidgetRoot::open_modal(Widget* modal) {
 
 void WidgetRoot::close_modal() {
     modal_ = nullptr;
+    // Focus must not linger in the closing modal: a button of the now hidden
+    // dialog would keep receiving Enter (dispatch_key routes to focused_,
+    // which bubbles through the hidden dialog into Dialog::on_key). Drop
+    // focus and any capture that started inside the modal.
+    set_focus(nullptr);
+    capture_ = nullptr;
     request_invalidate();
 }
 
@@ -432,15 +489,10 @@ std::string WidgetRoot::dump_tree() const {
 
 float Label::text_width_for(const render::FontAtlas& atlas) const {
     if (!atlas.valid()) return 0.0f;
-    float total = 0.0f;
-    for (unsigned char c : text_) {
-        if (c >= render::FontAtlas::kFirstChar && c <= render::FontAtlas::kLastChar) {
-            total += atlas.glyph(c).advance;
-        } else {
-            total += atlas.pixel_size() * 0.5f;
-        }
-    }
-    return total;
+    // Same per-codepoint model as RenderContext::text_width (the old
+    // per-byte billing measured a 3-byte CJK codepoint three times too
+    // wide).
+    return render::RenderContext::measure_text(text_, atlas);
 }
 
 void Label::draw(render::RenderContext& rc, const Theme& theme) {
@@ -783,7 +835,13 @@ void Panel::draw(render::RenderContext& rc, const Theme& theme) {
 // ---------------------------------------------------------------------------
 
 void Stack::layout_children() {
-    const size_t n = children_.size();
+    // Only visible children take part: hidden ones are skipped below, so
+    // they must not shrink the auto_size split nor add phantom spacing
+    // slots (same semantics as the layout containers in layouts.cpp).
+    size_t n = 0;
+    for (const auto& child : children_) {
+        if (child->visible) ++n;
+    }
     if (n == 0) return;
 
     const bool vertical = direction_ == Direction::Vertical;
@@ -814,6 +872,13 @@ void Stack::layout_children() {
 }
 
 void Stack::draw(render::RenderContext& rc, const Theme& theme) {
+    // Auto-relayout: Stack used to be the only container whose children had
+    // to be repositioned by an explicit layout_children() call from the
+    // application. Laying out on every draw is O(children) and picks up
+    // bounds changes, add_child and visibility flips on the next frame --
+    // the same contract the other containers get from their cached
+    // last-bounds + dirty flag, without extra per-instance state.
+    layout_children();
     Widget::draw(rc, theme);
 }
 
