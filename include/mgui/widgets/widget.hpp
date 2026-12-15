@@ -19,6 +19,8 @@
 
 namespace mgui::widgets {
 
+class ContextMenu; // forward declaration: set_context_menu takes a raw pointer
+
 enum class CursorHint : uint8_t {
     Arrow = 0,
     Hand = 1,
@@ -136,6 +138,16 @@ public:
     // container's own bounds did not change. Default: no-op.
     virtual void on_child_added(Widget* child) { (void)child; }
 
+    // ---- Context menu ----
+    // Attaches a ContextMenu (raw, non-owning pointer; the menu stays owned
+    // by the widget tree, typically a child of the root) to this widget.
+    // WidgetRoot::dispatch_mouse routes a right-button Down here (or to the
+    // nearest ancestor with one attached, walking up from the hit widget)
+    // to ContextMenu::open_at and consumes the event; without an attached
+    // menu the event bubbles as before. nullptr detaches.
+    void set_context_menu(ContextMenu* menu) { context_menu_ = menu; }
+    ContextMenu* context_menu() const { return context_menu_; }
+
     // ---- Cursor ----
     virtual CursorHint cursor_hint() const { return CursorHint::Arrow; }
 
@@ -172,6 +184,7 @@ protected:
 
     RectF bounds_;
     std::vector<std::unique_ptr<Widget>> children_;
+    ContextMenu* context_menu_ = nullptr;
 };
 
 // Root-level event dispatch: finds the target widget, updates hover/focus,

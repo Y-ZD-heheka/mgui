@@ -1,5 +1,6 @@
 #include "mgui/widgets/components.hpp"
 #include "mgui/widgets/controls.hpp"
+#include "mgui/widgets/context_menu.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -301,6 +302,26 @@ bool WidgetRoot::dispatch_mouse(const MouseEvent& ev) {
             if (mb->has_open_menu() && !inside) mb->close_menu();
         }
     });
+
+    // Context-menu routing: a right-button Down opens the ContextMenu
+    // attached via Widget::set_context_menu to the hit widget or, walking
+    // up the parent chain, the first ancestor that has one -- and the event
+    // is consumed. With nothing attached the event falls through to the
+    // normal bubble path below. (Placed after the modal gate, so a modal
+    // keeps priority, and after the outside-close loop, so an open
+    // ComboBox/MenuBar still sees the right-click first.)
+    if (ev.type == MouseEventType::Down && ev.button == MouseButton::Right) {
+        for (Widget* w = raw; w; w = w->parent) {
+            if (ContextMenu* menu = w->context_menu()) {
+                // Same capture bookkeeping as the generic Down path below:
+                // a stale capture from an earlier press must not survive.
+                capture_ = (raw && raw->enabled) ? raw : nullptr;
+                menu->open_at(ev.pos);
+                log_mouse_dispatch(ev, this, raw, true);
+                return true;
+            }
+        }
+    }
 
     // Hover tracking on every move.
     if (ev.type == MouseEventType::Move) {
