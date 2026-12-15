@@ -392,6 +392,10 @@ void AnchorLayout::draw(render::RenderContext& rc, const Theme& theme) {
 void SplitPane::set_min_extent(size_t i, float px) {
     if (i >= min_extents_.size()) min_extents_.resize(i + 1, 0.0f);
     min_extents_[i] = px;
+    // Same eager-relayout contract as set_collapsible: the floor must take
+    // effect on the next query even when the bounds did not change.
+    dirty_ = true;
+    relayout_if_needed();
 }
 
 void SplitPane::set_collapsible(size_t i, bool v) {
@@ -403,6 +407,8 @@ void SplitPane::set_collapsible(size_t i, bool v) {
 void SplitPane::set_stretch(size_t i, float factor) {
     if (i >= stretches_.size()) stretches_.resize(i + 1, 1.0f);
     stretches_[i] = factor;
+    dirty_ = true;
+    relayout_if_needed();
 }
 
 void SplitPane::set_sizes(const std::vector<float>& px) {
@@ -448,13 +454,23 @@ void SplitPane::layout_children() {
 
     if (sizes_.size() != n) sizes_.resize(n, 0.0f);
 
-    // Base extents: app-provided sizes, else an even split.
+    // Base extents: app-provided sizes, else an even split. App-provided
+    // values are clamped non-negative first: sizes() must never expose a
+    // negative extent.
     bool has_sizes = false;
     for (float s : sizes_) {
         if (s > 0.0f) { has_sizes = true; break; }
     }
     if (!has_sizes) {
         for (size_t i = 0; i < n; ++i) sizes_[i] = avail / static_cast<float>(n);
+    }
+    for (float& s : sizes_) s = std::max(0.0f, s);
+
+    // Effective minimums are a floor on EVERY path (even split, surplus,
+    // shrink): a pane with a floor never comes out below it unless the
+    // floors collectively overflow the available space (handled below).
+    for (size_t i = 0; i < n; ++i) {
+        sizes_[i] = std::max(sizes_[i], effective_min(i));
     }
 
     float sum = 0.0f;
@@ -468,6 +484,16 @@ void SplitPane::layout_children() {
         sizes_ = solve_weighted_tracks(n, sizes_, mins, avail);
         sum = 0.0f;
         for (float s : sizes_) sum += s;
+        if (sum > avail) {
+            // The minimums themselves exceed the available space (solve pins
+            // every track to its floor). Fall back to a proportional squeeze
+            // so sizes stay non-negative and the sum never overflows the
+            // pane — otherwise handle_rect would place handles outside the
+            // bounds and no grab point would exist.
+            const float scale = avail / sum;
+            for (float& s : sizes_) s *= scale;
+            sum = avail;
+        }
     }
 
     if (sum < avail) {
@@ -591,10 +617,17 @@ bool SplitPane::on_mouse(const MouseEvent& ev) {
                     others += sizes_[k];
                 }
             }
-            const float pair_total =
-                total - others - handle_w_ * static_cast<float>(n - 1);
-            const float lo = effective_min(i);
-            const float hi = std::max(lo, pair_total - effective_min(i + 1));
+            const float pair_total = std::max(
+                0.0f, total - others - handle_w_ * static_cast<float>(n - 1));
+            // Both sides of the pair keep their minimum while that is
+            // feasible; when the minimums do not fit (or would push a side
+            // negative) neither extent ever goes below 0. Previously lo was
+            // unclamped, so lo > pair_total - min(i+1) drove sizes_[i+1]
+            // negative and the sibling became permanently unhittable.
+            float lo = std::clamp(effective_min(i), 0.0f, pair_total);
+            float hi = pair_total -
+                       std::clamp(effective_min(i + 1), 0.0f, pair_total);
+            if (hi < lo) hi = lo;
             extent = std::clamp(extent, lo, hi);
 
             if (extent != sizes_[i]) {

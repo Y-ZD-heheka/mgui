@@ -854,6 +854,144 @@ TEST(StructuralChanges, HiddenChildExcludedFromLayout) {
 }
 
 // ---------------------------------------------------------------------------
+// Regression: minimum extents must hold on every layout path (even split,
+// surplus, shrink) while sizes stay non-negative and the sum never exceeds
+// the available space. A 200px floor inside a 100px pane (avail = 92 after
+// the 8px handle) overflows: the floors are squeezed proportionally instead
+// of overflowing the pane (which used to push handles outside the bounds).
+// ---------------------------------------------------------------------------
+
+TEST(SplitPane, MinBeyondAvailableSpaceStaysNonNegativeAndFits) {
+    SplitPane pane;
+    pane.set_bounds(0, 0, 100, 100);
+    auto* a = pane.add_child<Label>("a");
+    auto* b = pane.add_child<Label>("b");
+    pane.set_min_extent(0, 200.0f);
+    pane.set_collapsible(0, false);
+    pane.layout_children();
+
+    const float avail = 100.0f - 8.0f; // handle width
+    ASSERT_EQ(pane.sizes().size(), 2u);
+    float sum = 0.0f;
+    for (float s : pane.sizes()) {
+        EXPECT_GE(s, 0.0f);
+        sum += s;
+    }
+    EXPECT_LE(sum, avail + 1e-3f);
+    // min 200 > avail: the floored pane keeps a non-negative squeezed share.
+    EXPECT_GE(pane.sizes()[0], 0.0f);
+    EXPECT_FLOAT_EQ(pane.sizes()[0], avail);
+    EXPECT_FLOAT_EQ(pane.sizes()[1], 0.0f);
+    EXPECT_GE(a->bounds().w, 0.0f);
+    EXPECT_GE(b->bounds().w, 0.0f);
+
+    // Feasible-min companion: with room to spare the floor is honored
+    // exactly and the sibling absorbs the remainder.
+    SplitPane big;
+    big.set_bounds(0, 0, 200, 100);
+    big.add_child<Label>("a");
+    big.add_child<Label>("b");
+    big.set_min_extent(0, 150.0f);
+    big.set_collapsible(0, false);
+    big.layout_children();
+    EXPECT_FLOAT_EQ(big.sizes()[0], 150.0f);
+    EXPECT_FLOAT_EQ(big.sizes()[1], 42.0f); // 192 - 150
+}
+
+// ---------------------------------------------------------------------------
+// Regression: dragging the handle of a pane whose minimum overflowed the
+// available space must never drive either side negative (the old unclamped
+// lo could exceed pair_total - min(i+1), making the sibling's extent — and
+// its hit area — permanently negative).
+// ---------------------------------------------------------------------------
+
+TEST(SplitPane, DragToExtremeWithOverflowingMinNeverGoesNegative) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* pane = root.add_child<SplitPane>();
+    pane->set_bounds(0, 0, 100, 100);
+    pane->add_child<Label>("a");
+    pane->add_child<Label>("b");
+    pane->set_min_extent(0, 200.0f);
+    pane->set_collapsible(0, false);
+    pane->layout_children();
+    // Squeezed layout: a takes the full 92px, the handle sits at [92, 100].
+    ASSERT_FLOAT_EQ(pane->sizes()[0], 92.0f);
+
+    // Grab the handle and drag it as far left as possible.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 96, 50));
+    root.dispatch_mouse(mouse(MouseEventType::Move, 0, 50));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 0, 50));
+
+    for (float s : pane->sizes()) EXPECT_GE(s, 0.0f);
+    EXPECT_GE(pane->children()[0]->bounds().w, 0.0f);
+    EXPECT_GE(pane->children()[1]->bounds().w, 0.0f);
+    // Both children remain hittable through the normal hit test.
+    EXPECT_TRUE(pane->children()[0]->hit_test({10.0f, 50.0f}));
+    // The floored pane holds at least its (squeezed) extent.
+    EXPECT_FLOAT_EQ(pane->sizes()[0], 92.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: after set_sizes on an over-wide request with an overflowing
+// min, the handle must land INSIDE the pane bounds so a grab point exists
+// (x=99 of a 100px pane must start a drag).
+// ---------------------------------------------------------------------------
+
+TEST(SplitPane, HandleStaysGrabableAfterOversizedSetSizes) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* pane = root.add_child<SplitPane>();
+    pane->set_bounds(0, 0, 100, 100);
+    pane->add_child<Label>("a");
+    pane->add_child<Label>("b");
+    pane->set_min_extent(0, 200.0f);
+    pane->set_collapsible(0, false);
+    pane->set_sizes({200.0f, 0.0f});
+
+    // Sizes squeezed into the pane; nothing negative, nothing overflowing.
+    ASSERT_EQ(pane->sizes().size(), 2u);
+    float sum = 0.0f;
+    for (float s : pane->sizes()) {
+        EXPECT_GE(s, 0.0f);
+        sum += s;
+    }
+    EXPECT_LE(sum, 92.0f + 1e-3f);
+
+    // The handle (now at x ~= 92) must be grabbable at x=99: a Down there
+    // starts a drag, which the resize cursor reports.
+    EXPECT_EQ(pane->cursor_hint(), CursorHint::Arrow);
+    root.dispatch_mouse(mouse(MouseEventType::Down, 99, 50));
+    EXPECT_EQ(pane->cursor_hint(), CursorHint::ResizeEW);
+    root.dispatch_mouse(mouse(MouseEventType::Up, 99, 50));
+    EXPECT_EQ(pane->cursor_hint(), CursorHint::Arrow);
+}
+
+// ---------------------------------------------------------------------------
+// Regression: set_min_extent must trigger a relayout by itself (same eager
+// contract as set_collapsible), without any bounds change in between.
+// ---------------------------------------------------------------------------
+
+TEST(SplitPane, SetMinExtentRelayoutsImmediately) {
+    SplitPane pane;
+    pane.set_bounds(0, 0, 200, 100);
+    pane.add_child<Label>("a");
+    pane.add_child<Label>("b");
+    pane.layout_children(); // even 96/96 split
+    pane.set_collapsible(0, false); // floor active, but min is still 0
+    ASSERT_FLOAT_EQ(pane.children()[0]->bounds().w, 96.0f);
+
+    // Bounds unchanged: the new min must re-divide the panes right away.
+    pane.set_min_extent(0, 150.0f);
+
+    EXPECT_FLOAT_EQ(pane.sizes()[0], 150.0f);
+    EXPECT_FLOAT_EQ(pane.sizes()[1], 42.0f);
+    EXPECT_FLOAT_EQ(pane.children()[0]->bounds().w, 150.0f);
+    EXPECT_FLOAT_EQ(pane.children()[1]->bounds().x, 158.0f); // 150 + handle
+    EXPECT_FLOAT_EQ(pane.children()[1]->bounds().w, 42.0f);
+}
+
+// ---------------------------------------------------------------------------
 // Regression: SplitPane::set_sizes must apply immediately even when the
 // bounds did not change since the last layout.
 // ---------------------------------------------------------------------------
