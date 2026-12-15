@@ -69,7 +69,9 @@ public:
 
     // Absolute client coordinates of the popup panel (valid while open;
     // stale after close). The origin is the anchor point, clamped so the
-    // whole panel stays inside the client area.
+    // whole panel stays inside the client area. Long menus cap the panel
+    // height to the client area (minus a safety margin); the item overflow
+    // scrolls inside the panel instead of growing past the client.
     RectF popup_bounds() const {
         return RectF(origin_.x, origin_.y, menu_w_, menu_h_);
     }
@@ -77,6 +79,13 @@ public:
     // Row the keyboard highlight sits on: 0 until Up/Down engage it, then
     // any index in [0, item_count - 1] (same convention as MenuBar).
     size_t highlighted() const { return kb_nav_ ? kb_row_ : 0; }
+
+    // Internal scrolling for long menus: the panel height is capped to the
+    // client area (minus a safety margin) by layout_popup, and the item
+    // overflow scrolls inside the popup. scroll_offset() is the item-list
+    // offset in px -- 0 while every row fits (short menus never scroll and
+    // keep their historical geometry exactly).
+    float scroll_offset() const { return scroll_y_; }
 
     // Opens (or repositions) the menu with its top-left at `pos`, clamped
     // into the client area. Takes keyboard focus. Safe to call while open.
@@ -113,18 +122,27 @@ private:
     // client area. Also stretches the widget bounds over the client area so
     // every pointer event routes through the open menu.
     void layout_popup(Vec2 anchor);
-    // Row index under an absolute point, or -1. row_inset_ is captured in
-    // draw (theme.spacing_tiny) so hit-testing matches without theme access.
+    // Row index under an absolute point, or -1. Maps through the scroll
+    // offset; row_inset_ is captured in draw (theme.spacing_tiny) so
+    // hit-testing matches without theme access.
     int row_at(Vec2 p) const;
     // Close-then-activate for the highlighted/enabled row; false when the
     // row is disabled or missing (menu stays open).
     bool activate_row(size_t index);
+    // Max item-list scroll offset: full content height minus the (capped)
+    // panel height, clamped at 0 (short menus never scroll).
+    float max_scroll() const;
+    // Scroll so row `index` is fully visible inside the panel (keyboard
+    // navigation on long menus).
+    void ensure_row_visible(size_t index);
+    // Clamp scroll_y_ into [0, max_scroll()] (the panel size may change).
+    void clamp_scroll();
 
     std::vector<Item> items_;
     bool open_ = false;
     Vec2 origin_; // popup top-left, absolute client coords (clamped)
     float menu_w_ = 0.0f;
-    float menu_h_ = 0.0f;
+    float menu_h_ = 0.0f; // capped to the client area (see layout_popup)
     size_t kb_row_ = 0;
     bool kb_nav_ = false; // armed by arrow keys, reset on open/close
     size_t hover_row_ = static_cast<size_t>(-1);
@@ -135,6 +153,8 @@ private:
     // Widest label measured with real text metrics during draw (-1 = never
     // drawn yet; layout_popup then uses the per-codepoint estimate).
     float measured_widest_ = -1.0f;
+    // Item-list scroll offset in px (0 = top; grows downward).
+    float scroll_y_ = 0.0f;
 };
 
 } // namespace mgui::widgets

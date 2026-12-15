@@ -138,10 +138,17 @@ Vec2 chain_offset(Widget* w) {
     return off;
 }
 
+// Safety margin kept between a capped popup panel and the client edge, and
+// the row-list scroll step per wheel notch (same 40px as ScrollView).
+constexpr float kSafeMargin = 8.0f;
+constexpr float kWheelStep = 40.0f;
+
 // Clamp a desired absolute popup rect (hanging `gap` below `anchor`) into the
 // client area. Vertical: when it does not fit below the anchor and there is
 // room above it (same gap), flip above; otherwise shift inside (pinned to the
-// client top when it is taller than the client -- scrolling is out of scope).
+// client top when it is taller than the client -- the callers then cap the
+// panel height to the client area and the overflow scrolls inside the popup,
+// so every row stays reachable).
 // Horizontal: always clamped inside; a popup at least as wide as the client
 // pins to the client left (ContextMenu's rule).
 RectF clamp_popup_rect(RectF want, const RectF& anchor, const RectF& client,
@@ -667,6 +674,8 @@ void ComboBox::open(bool v) {
         if (!popup_) {
             popup_ = add_child<ComboPopup>(this);
         }
+        // Every open starts at the top of the (possibly scrollable) list.
+        popup_->reset_scroll();
     }
     if (popup_) popup_->visible = v;
     request_invalidate();
@@ -715,9 +724,19 @@ void ComboBox::draw(render::RenderContext& rc, const Theme& theme) {
         // reachable -- mouse events only carry client coordinates).
         constexpr float kGap = 4.0f;
         const RectF want{r.x, r.bottom() + kGap, w, h};
-        const RectF placed =
-            clamp_popup_rect(want, r, root_client(this), kGap);
-        place_popup_absolute(popup_, placed);
+        const RectF client = root_client(this);
+        const RectF placed = clamp_popup_rect(want, r, client, kGap);
+        // Height cap: the panel never grows taller than the client area
+        // (minus a safety margin); the overflow becomes an internal scroll
+        // (wheel / keyboard) inside ComboPopup, so every row stays visible
+        // and clickable. Placement keeps the historical rule (computed with
+        // the full height above: hang below, flip up, or pin inside).
+        float capped_h = h;
+        if (client.h > 0.0f) {
+            capped_h = std::min(h, std::max(0.0f, client.h - kSafeMargin));
+        }
+        place_popup_absolute(popup_,
+                             RectF{placed.x, placed.y, placed.w, capped_h});
     }
 }
 
@@ -753,11 +772,15 @@ bool ComboBox::on_key(const KeyEvent& ev) {
         case Key::Down:
             kb_nav_ = true;
             if (kb_row_ + 1 < n) ++kb_row_;
+            // Keep the highlighted row inside the (capped) panel: long
+            // lists scroll so the band never leaves the visible area.
+            if (popup_) popup_->ensure_row_visible(kb_row_);
             request_invalidate();
             return true;
         case Key::Up:
             kb_nav_ = true;
             if (kb_row_ > 0) --kb_row_;
+            if (popup_) popup_->ensure_row_visible(kb_row_);
             request_invalidate();
             return true;
         case Key::Enter:
@@ -781,20 +804,54 @@ void ComboPopup::sync_row_tweens() {
     }
 }
 
+float ComboPopup::max_scroll() const {
+    const float content_h =
+        static_cast<float>(owner_->items().size()) * ComboBox::kRowHeight +
+        8.0f; // row-top inset + row band + bottom padding
+    return std::max(0.0f, content_h - absolute_bounds().h);
+}
+
+void ComboPopup::ensure_row_visible(size_t index) {
+    const float max_scroll = this->max_scroll();
+    if (max_scroll <= 0.0f || absolute_bounds().h <= 0.0f) {
+        scroll_y_ = 0.0f; // short list (or not laid out yet): nothing to do
+        return;
+    }
+    // Row `index` sits at row_top_inset_ + index*rowH - scroll_y_ relative
+    // to the panel top; shift the offset just enough to bring it fully into
+    // view, then clamp into the travel range.
+    const float panel_h = absolute_bounds().h;
+    const float row_top = row_top_inset_ +
+                          static_cast<float>(index) * ComboBox::kRowHeight -
+                          scroll_y_;
+    const float row_bot = row_top + ComboBox::kRowHeight;
+    if (row_top < 0.0f) {
+        scroll_y_ += row_top;
+    } else if (row_bot > panel_h) {
+        scroll_y_ += row_bot - panel_h;
+    }
+    scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll);
+}
+
 void ComboPopup::draw(render::RenderContext& rc, const Theme& theme) {
     RectF r = absolute_bounds();
     sync_row_tweens();
     row_top_inset_ = theme.spacing_tiny;
     // Popup panel: shadow stack (E6) + subtle top-light/bottom-dark gradient
-    // (E7), matching Panel/Dialog surfaces.
+    // (E7), matching Panel/Dialog surfaces. The bounds are the capped panel
+    // (ComboBox::draw caps the height to the client area).
     emit_shadow(rc, r, theme, theme.radius_small);
     rc.gradient_rect(r.x, r.y, r.w, r.h, theme.panel,
                      lerp_color(theme.panel, theme.background, 0.3f),
                      render::GradientDir::Vertical, theme.radius_small);
     Widget::draw_outline(rc, r, theme.panel_border, theme.border_width);
+    // Rows scroll inside the panel: clip to it and offset by scroll_y_, so
+    // only the visible band of a long list is painted.
+    rc.push_clip(r.x, r.y, r.w, r.h);
     for (size_t i = 0; i < owner_->items().size(); ++i) {
         float y = r.y + row_top_inset_ +
-                static_cast<float>(i) * ComboBox::kRowHeight;
+                static_cast<float>(i) * ComboBox::kRowHeight - scroll_y_;
+        if (y + ComboBox::kRowHeight <= r.y || y >= r.bottom()) continue;
         // Keyboard highlight (Up/Down while open): solid control_hover band.
         // highlighted() equals selected() until arrow keys engage, and the
         // selected row keeps its accent fill, so a mouse-only session draws
@@ -817,6 +874,7 @@ void ComboPopup::draw(render::RenderContext& rc, const Theme& theme) {
         float baseline = y + ComboBox::kRowHeight * 0.5f + theme.font_size * 0.35f;
         rc.text(owner_->items()[i], r.x + 12.0f, baseline, theme.text);
     }
+    rc.pop_clip();
 }
 
 void ComboPopup::on_update(float dt) {
@@ -858,8 +916,23 @@ bool ComboPopup::is_animating() const {
 bool ComboPopup::on_mouse(const MouseEvent& ev) {
     sync_row_tweens();
     RectF r = absolute_bounds();
+    if (ev.type == MouseEventType::Scroll) {
+        // Wheel over the popup scrolls the row list (same 40px/notch and
+        // sign convention as ScrollView: positive delta scrolls up). Short
+        // lists have nothing to scroll and keep bubbling untouched.
+        if (!r.contains(ev.pos)) return false;
+        const float max_scroll = this->max_scroll();
+        if (max_scroll <= 0.0f) return false;
+        scroll_y_ =
+            std::clamp(scroll_y_ - ev.scroll_delta * kWheelStep, 0.0f,
+                       max_scroll);
+        request_invalidate();
+        return true;
+    }
     if (ev.type == MouseEventType::Move) {
-        float rel = ev.pos.y - (r.y + row_top_inset_);
+        // Hit mapping runs through the scroll offset: the row under the
+        // cursor is the one drawn at ev.pos.y (rows move by -scroll_y_).
+        float rel = ev.pos.y - (r.y + row_top_inset_) + scroll_y_;
         hover_row_ = (rel >= 0 && r.contains(ev.pos))
                          ? static_cast<size_t>(rel / ComboBox::kRowHeight)
                          : static_cast<size_t>(-1);
@@ -870,7 +943,7 @@ bool ComboPopup::on_mouse(const MouseEvent& ev) {
     }
     if (ev.type != MouseEventType::Up) return false;
     if (!r.contains(ev.pos)) return false;
-    float rel = ev.pos.y - (r.y + row_top_inset_);
+    float rel = ev.pos.y - (r.y + row_top_inset_) + scroll_y_;
     if (rel < 0) return false;
     size_t index = static_cast<size_t>(rel / ComboBox::kRowHeight);
     if (index >= owner_->items().size()) return false;
@@ -1032,6 +1105,8 @@ void MenuBar::open_menu(size_t index) {
     kb_row_ = 0;
     if (!popup_) popup_ = add_child<Popup>(this);
     popup_->visible = true;
+    // Every open starts at the top of the (possibly scrollable) list.
+    popup_->reset_scroll();
     request_invalidate();
 }
 
@@ -1080,8 +1155,10 @@ void MenuBar::draw(render::RenderContext& rc, const Theme& theme) {
         for (size_t i = 0; i < open_menu_; ++i) ox += menu_widths_[i];
         // Clamped into the root client area (same rule as ContextMenu): a
         // dropdown near the right edge shifts left, one taller than the space
-        // below stays pinned inside instead of hanging off-window, so every
-        // row remains visible and clickable.
+        // below stays pinned inside instead of hanging off-window. The bounds
+        // keep the full content height; Popup::draw caps the visible panel to
+        // the client area and the overflow scrolls inside it, so every row
+        // remains visible and clickable.
         const RectF want{ox, r.y + kBarHeight, w, h};
         const RectF placed =
             clamp_popup_rect(want, r, root_client(this), 0.0f);
@@ -1153,11 +1230,15 @@ bool MenuBar::on_key(const KeyEvent& ev) {
         case Key::Down:
             kb_nav_ = true;
             if (kb_row_ + 1 < m.items.size()) ++kb_row_;
+            // Keep the highlighted item inside the (capped) dropdown panel:
+            // long menus scroll so the band never leaves the visible area.
+            if (popup_) popup_->ensure_row_visible(kb_row_);
             request_invalidate();
             return true;
         case Key::Up:
             kb_nav_ = true;
             if (kb_row_ > 0) --kb_row_;
+            if (popup_) popup_->ensure_row_visible(kb_row_);
             request_invalidate();
             return true;
         case Key::Enter:
@@ -1193,10 +1274,53 @@ void MenuBar::Popup::sync_row_tweens() {
     if (row_tweens_.size() != n) row_tweens_.resize(n);
 }
 
+RectF MenuBar::Popup::panel_rect() const {
+    RectF r = absolute_bounds();
+    const RectF client = root_client(owner_);
+    // The bounds keep the full content height (historical placement, pinned
+    // to the client top for tall menus); the drawn/hit-tested panel is
+    // capped to the client area minus the safety margin. A client smaller
+    // than the popup's own origin band (detached widget) skips the cap.
+    if (client.h > 0.0f && client.bottom() > r.y + kSafeMargin) {
+        r.h = std::min(r.h, client.bottom() - r.y - kSafeMargin);
+    }
+    return r;
+}
+
+float MenuBar::Popup::max_scroll() const {
+    if (owner_->open_menu_ >= owner_->menus_.size()) return 0.0f;
+    const size_t n = owner_->menus_[owner_->open_menu_].items.size();
+    const float content_h =
+        static_cast<float>(n) * MenuBar::kItemHeight + 8.0f;
+    return std::max(0.0f, content_h - panel_rect().h);
+}
+
+void MenuBar::Popup::ensure_row_visible(size_t index) {
+    const float max_scroll = this->max_scroll();
+    if (max_scroll <= 0.0f || panel_rect().h <= 0.0f) {
+        scroll_y_ = 0.0f; // short menu (or not laid out yet): nothing to do
+        return;
+    }
+    // Item `index` sits at row_top_inset_ + index*itemH - scroll_y_
+    // relative to the panel top; shift just enough to bring it fully into
+    // view, then clamp into the travel range.
+    const float panel_h = panel_rect().h;
+    const float row_top =
+        row_top_inset_ + static_cast<float>(index) * MenuBar::kItemHeight -
+        scroll_y_;
+    const float row_bot = row_top + MenuBar::kItemHeight;
+    if (row_top < 0.0f) {
+        scroll_y_ += row_top;
+    } else if (row_bot > panel_h) {
+        scroll_y_ += row_bot - panel_h;
+    }
+    scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll);
+}
+
 void MenuBar::Popup::draw(render::RenderContext& rc, const Theme& theme) {
     if (owner_->open_menu_ >= owner_->menus_.size()) return;
     const MenuBar::Menu& m = owner_->menus_[owner_->open_menu_];
-    RectF r = absolute_bounds();
+    const RectF r = panel_rect(); // capped visible panel (bounds may be taller)
     sync_row_tweens();
     row_top_inset_ = theme.spacing_tiny;
     // Popup panel: shadow stack (E6) + subtle vertical gradient (E7).
@@ -1205,9 +1329,13 @@ void MenuBar::Popup::draw(render::RenderContext& rc, const Theme& theme) {
                      lerp_color(theme.panel, theme.background, 0.3f),
                      render::GradientDir::Vertical, theme.radius_small);
     Widget::draw_outline(rc, r, theme.panel_border, theme.border_width);
+    // Items scroll inside the panel: clip to it and offset by scroll_y_, so
+    // only the visible band of a long menu is painted.
+    rc.push_clip(r.x, r.y, r.w, r.h);
     for (size_t i = 0; i < m.items.size(); ++i) {
         float y = r.y + row_top_inset_ +
-                static_cast<float>(i) * MenuBar::kItemHeight;
+                static_cast<float>(i) * MenuBar::kItemHeight - scroll_y_;
+        if (y + MenuBar::kItemHeight <= r.y || y >= r.bottom()) continue;
         // Keyboard highlight (Up/Down while open): solid menu_hover band,
         // only once arrow keys engaged so mouse-only frames stay identical.
         if (owner_->kb_nav_ && i == owner_->kb_row_) {
@@ -1225,6 +1353,7 @@ void MenuBar::Popup::draw(render::RenderContext& rc, const Theme& theme) {
             y + MenuBar::kItemHeight * 0.5f + theme.font_size * 0.35f;
         rc.text(m.items[i].label, r.x + 16.0f, baseline, theme.text);
     }
+    rc.pop_clip();
 }
 
 void MenuBar::Popup::on_update(float dt) {
@@ -1266,17 +1395,34 @@ bool MenuBar::Popup::is_animating() const {
 bool MenuBar::Popup::on_mouse(const MouseEvent& ev) {
     if (owner_->open_menu_ >= owner_->menus_.size()) return false;
     const MenuBar::Menu& m = owner_->menus_[owner_->open_menu_];
-    RectF r = absolute_bounds();
+    // Hit-testing and scrolling run against the capped panel, not the
+    // (possibly taller) bounds: for short menus panel == bounds.
+    const RectF r = panel_rect();
+    if (ev.type == MouseEventType::Scroll) {
+        // Wheel over the panel scrolls the item list (same 40px/notch and
+        // sign convention as ScrollView). Short menus keep bubbling.
+        if (!r.contains(ev.pos)) return false;
+        const float max_scroll = this->max_scroll();
+        if (max_scroll <= 0.0f) return false;
+        scroll_y_ =
+            std::clamp(scroll_y_ - ev.scroll_delta * kWheelStep, 0.0f,
+                       max_scroll);
+        request_invalidate();
+        return true;
+    }
     if (ev.type == MouseEventType::Move) {
-        float rel = ev.pos.y - (r.y + row_top_inset_);
-        hover_row_ = (rel >= 0) ? static_cast<size_t>(rel / MenuBar::kItemHeight)
-                                : static_cast<size_t>(-1);
+        // Hit mapping runs through the scroll offset: the item under the
+        // cursor is the one drawn at ev.pos.y.
+        float rel = ev.pos.y - (r.y + row_top_inset_) + scroll_y_;
+        hover_row_ = (rel >= 0 && r.contains(ev.pos))
+                         ? static_cast<size_t>(rel / MenuBar::kItemHeight)
+                         : static_cast<size_t>(-1);
         if (hover_row_ >= m.items.size()) hover_row_ = static_cast<size_t>(-1);
         return true;
     }
     if (ev.type != MouseEventType::Up) return false;
     if (!r.contains(ev.pos)) return false;
-    float rel = ev.pos.y - (r.y + row_top_inset_);
+    float rel = ev.pos.y - (r.y + row_top_inset_) + scroll_y_;
     if (rel < 0) return false;
     size_t index = static_cast<size_t>(rel / MenuBar::kItemHeight);
     if (index >= m.items.size()) return false;

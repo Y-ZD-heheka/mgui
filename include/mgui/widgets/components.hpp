@@ -135,6 +135,8 @@ private:
     Tween hover_t_; // 0 = none, 1 = hovered (track brightens)
 };
 
+class ComboPopup; // forward declaration: the lazily-created popup child
+
 // ---------------------------------------------------------------------------
 // ComboBox: closed button + overlay popup list.
 // ---------------------------------------------------------------------------
@@ -179,7 +181,7 @@ private:
     std::string empty_;
     size_t selected_ = 0;
     bool open_ = false;
-    Widget* popup_ = nullptr; // ComboPopup child, created lazily
+    ComboPopup* popup_ = nullptr; // ComboPopup child, created lazily
     std::function<void(size_t, const std::string&)> on_select_;
     Tween hover_t_; // header hover (closed state bg toward control_hover)
     // Keyboard-highlight state: kb_row_ is the highlighted row, valid while
@@ -201,8 +203,21 @@ public:
     void on_update(float dt) override;
     bool is_animating() const override;
 
+    // Internal scrolling for long lists: the popup height is capped to the
+    // client area (minus a safety margin) by ComboBox::draw, and the row
+    // overflow scrolls inside the panel. scroll_offset() is the row-list
+    // offset in px (0 while the list fits); ensure_row_visible() is the
+    // keyboard helper keeping the highlighted row inside the panel;
+    // reset_scroll() runs per open.
+    float scroll_offset() const { return scroll_y_; }
+    void ensure_row_visible(size_t index);
+    void reset_scroll() { scroll_y_ = 0.0f; }
+
 private:
     void sync_row_tweens();
+    // Max scroll offset: full content height minus the (capped) panel
+    // height, clamped at 0 (short lists never scroll).
+    float max_scroll() const;
 
     ComboBox* owner_;
     size_t hover_row_ = static_cast<size_t>(-1);
@@ -210,6 +225,8 @@ private:
     // Row-list top inset captured during draw (theme.spacing_tiny) so the
     // mouse hit-test stays in sync without theme access in on_mouse.
     float row_top_inset_ = 4.0f;
+    // Row-list scroll offset in px (0 = top; grows downward).
+    float scroll_y_ = 0.0f;
 };
 
 // ---------------------------------------------------------------------------
@@ -294,8 +311,23 @@ public:
         void on_update(float dt) override;
         bool is_animating() const override;
 
+        // The dropdown's bounds keep the full content height (the historical
+        // placement), but only this rect -- capped to the client area minus a
+        // safety margin -- is drawn and hit-tested; the row overflow scrolls
+        // inside the panel (wheel / keyboard). For short menus panel_rect()
+        // equals the absolute bounds.
+        RectF panel_rect() const;
+        // Row-list scroll offset in px (0 while the list fits), the keyboard
+        // helper keeping a row visible, and the per-open reset.
+        float scroll_offset() const { return scroll_y_; }
+        void ensure_row_visible(size_t index);
+        void reset_scroll() { scroll_y_ = 0.0f; }
+
     private:
         void sync_row_tweens();
+        // Max scroll offset: full content height minus the panel height,
+        // clamped at 0 (short menus never scroll).
+        float max_scroll() const;
 
         MenuBar* owner_;
         size_t hover_row_ = static_cast<size_t>(-1);
@@ -303,6 +335,8 @@ public:
         // Row-list top inset captured during draw (theme.spacing_tiny) so
         // the mouse hit-test stays in sync without theme access.
         float row_top_inset_ = 4.0f;
+        // Row-list scroll offset in px (0 = top; grows downward).
+        float scroll_y_ = 0.0f;
     };
 
 private:

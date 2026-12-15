@@ -37,6 +37,16 @@ Widget* top_widget(Widget* w) {
     return w;
 }
 
+// Safety margin kept between the capped popup panel and the client edge,
+// and the row-list scroll step per wheel notch (same 40px as ScrollView).
+constexpr float kSafeMargin = 8.0f;
+constexpr float kWheelStep = 40.0f;
+
+// Full row-list content height (top inset + item band + bottom padding).
+float content_height(const std::vector<ContextMenu::Item>& items) {
+    return static_cast<float>(items.size()) * ContextMenu::kItemHeight + 8.0f;
+}
+
 } // namespace
 
 RectF ContextMenu::client_bounds() const {
@@ -53,11 +63,20 @@ void ContextMenu::layout_popup(Vec2 anchor) {
     float widest = measured_widest_ >= 0.0f ? measured_widest_
                                             : estimate_widest(items_);
     menu_w_ = widest + 48.0f;
-    menu_h_ = static_cast<float>(items_.size()) * kItemHeight + 8.0f;
+    // Height cap: the panel never grows taller than the client area (minus
+    // a safety margin); the item overflow scrolls inside the popup (wheel /
+    // keyboard), so every row stays visible and clickable. Short menus
+    // (content <= cap) keep their historical geometry exactly.
+    const float content_h = content_height(items_);
+    float cap = content_h;
+    const RectF client = client_bounds();
+    if (client.h > 0.0f) {
+        cap = std::max(0.0f, client.h - kSafeMargin);
+    }
+    menu_h_ = std::min(content_h, cap);
 
     // Clamp the anchor so the whole panel stays inside the client area
     // (never an unconditional "directly below the cursor" placement).
-    const RectF client = client_bounds();
     float ox = anchor.x;
     float oy = anchor.y;
     if (client.w > 0.0f && client.h > 0.0f) {
@@ -83,10 +102,11 @@ void ContextMenu::layout_popup(Vec2 anchor) {
     open_ = true;
     visible = true;
     // Keyboard highlight resets per open (MenuBar's convention): row 0, band
-    // un-armed until arrow keys engage.
+    // un-armed until arrow keys engage. The item list starts at the top.
     kb_nav_ = false;
     kb_row_ = 0;
     hover_row_ = static_cast<size_t>(-1);
+    scroll_y_ = 0.0f;
     row_tweens_.assign(items_.size(), Tween{});
 
     // Take keyboard focus so Up/Down/Enter/Escape reach the menu through
@@ -106,6 +126,7 @@ void ContextMenu::close() {
     kb_nav_ = false;
     kb_row_ = 0;
     hover_row_ = static_cast<size_t>(-1);
+    scroll_y_ = 0.0f;
     // Focus must not linger on the hidden menu: drop it so the focus ring
     // and Tab traversal start from a clean state (same rule as Dialog's
     // escape path).
@@ -118,11 +139,46 @@ void ContextMenu::close() {
 int ContextMenu::row_at(Vec2 p) const {
     const RectF pb = popup_bounds();
     if (p.x < pb.x || p.x >= pb.right()) return -1;
-    const float rel = p.y - (pb.y + row_inset_);
+    // The capped panel is the hit region: points below it (inside the
+    // client but past the panel bottom) are not rows. For short menus the
+    // bounds equal the panel and the rel/index checks below already reject
+    // them, so this guard only changes capped-menu behaviour.
+    if (p.y < pb.y || p.y >= pb.bottom()) return -1;
+    // Hit mapping runs through the scroll offset: the row under the cursor
+    // is the one drawn at p.y (rows move by -scroll_y_).
+    const float rel = p.y - (pb.y + row_inset_) + scroll_y_;
     if (rel < 0.0f) return -1;
     const size_t index = static_cast<size_t>(rel / kItemHeight);
     if (index >= items_.size()) return -1;
     return static_cast<int>(index);
+}
+
+float ContextMenu::max_scroll() const {
+    return std::max(0.0f, content_height(items_) - menu_h_);
+}
+
+void ContextMenu::clamp_scroll() {
+    scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll());
+}
+
+void ContextMenu::ensure_row_visible(size_t index) {
+    const float max_scroll = this->max_scroll();
+    if (max_scroll <= 0.0f || menu_h_ <= 0.0f) {
+        scroll_y_ = 0.0f; // short menu (or no panel): nothing to scroll
+        return;
+    }
+    // Item `index` sits at row_inset_ + index*itemH - scroll_y_ relative to
+    // the panel top; shift just enough to bring it fully into view, then
+    // clamp into the travel range.
+    const float row_top =
+        row_inset_ + static_cast<float>(index) * kItemHeight - scroll_y_;
+    const float row_bot = row_top + kItemHeight;
+    if (row_top < 0.0f) {
+        scroll_y_ += row_top;
+    } else if (row_bot > menu_h_) {
+        scroll_y_ += row_bot - menu_h_;
+    }
+    scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll);
 }
 
 bool ContextMenu::activate_row(size_t index) {
@@ -181,8 +237,22 @@ bool ContextMenu::on_mouse(const MouseEvent& ev) {
                                     : static_cast<size_t>(-1);
             return true;
         }
+        case MouseEventType::Scroll: {
+            // Wheel over the popup panel scrolls the item list (same
+            // 40px/notch and sign convention as ScrollView: positive delta
+            // scrolls up). Outside the panel, or a short menu with nothing
+            // to scroll, the event keeps bubbling untouched.
+            const RectF pb = popup_bounds();
+            if (!pb.contains(ev.pos)) return false;
+            const float max_scroll = this->max_scroll();
+            if (max_scroll <= 0.0f) return false;
+            scroll_y_ = std::clamp(scroll_y_ - ev.scroll_delta * kWheelStep,
+                                   0.0f, max_scroll);
+            request_invalidate();
+            return true;
+        }
         default:
-            // Up/Scroll and non-Left/Right buttons are ignored.
+            // Up and non-Left/Right buttons are ignored.
             return false;
     }
 }
@@ -193,11 +263,15 @@ bool ContextMenu::on_key(const KeyEvent& ev) {
         case Key::Down:
             kb_nav_ = true;
             if (kb_row_ + 1 < items_.size()) ++kb_row_;
+            // Keep the highlighted row inside the (capped) panel: long
+            // menus scroll so the band never leaves the visible area.
+            ensure_row_visible(kb_row_);
             request_invalidate();
             return true;
         case Key::Up:
             kb_nav_ = true;
             if (kb_row_ > 0) --kb_row_;
+            ensure_row_visible(kb_row_);
             request_invalidate();
             return true;
         case Key::Enter:
@@ -240,17 +314,22 @@ void ContextMenu::draw(render::RenderContext& rc, const Theme& theme) {
 
     // Refresh the real metrics and re-clamp: the first open placed the
     // panel with the pre-draw estimate, the first frame may need to nudge
-    // it back inside the client area.
+    // it back inside the client area. The height cap mirrors layout_popup
+    // (real metrics can change the panel size).
     measured_widest_ = 0.0f;
     for (const auto& it : items_) {
         measured_widest_ = std::max(measured_widest_, rc.text_width(it.label));
     }
     const float new_w = measured_widest_ + 48.0f;
-    const float new_h = static_cast<float>(items_.size()) * kItemHeight + 8.0f;
+    const float content_h = content_height(items_);
+    float new_h = content_h;
+    const RectF client = client_bounds();
+    if (client.h > 0.0f) {
+        new_h = std::min(content_h, std::max(0.0f, client.h - kSafeMargin));
+    }
     if (new_w != menu_w_ || new_h != menu_h_) {
         menu_w_ = new_w;
         menu_h_ = new_h;
-        const RectF client = client_bounds();
         if (client.w > 0.0f && client.h > 0.0f) {
             origin_.x = (menu_w_ >= client.w)
                             ? client.x
@@ -261,6 +340,8 @@ void ContextMenu::draw(render::RenderContext& rc, const Theme& theme) {
                             : std::clamp(origin_.y, client.y,
                                          client.bottom() - menu_h_);
         }
+        // The travel range may have changed with the panel size.
+        clamp_scroll();
     }
 
     const RectF r = popup_bounds();
@@ -273,8 +354,13 @@ void ContextMenu::draw(render::RenderContext& rc, const Theme& theme) {
                      render::GradientDir::Vertical, theme.radius_small);
     Widget::draw_outline(rc, r, theme.panel_border, theme.border_width);
 
+    // Items scroll inside the panel: clip to it and offset by scroll_y_, so
+    // only the visible band of a long menu is painted.
+    rc.push_clip(r.x, r.y, r.w, r.h);
     for (size_t i = 0; i < items_.size(); ++i) {
-        const float y = r.y + row_inset_ + static_cast<float>(i) * kItemHeight;
+        const float y =
+            r.y + row_inset_ + static_cast<float>(i) * kItemHeight - scroll_y_;
+        if (y + kItemHeight <= r.y || y >= r.bottom()) continue;
         // Keyboard highlight (Up/Down while open): solid menu_hover band,
         // only once arrow keys engaged so mouse-only frames stay identical.
         if (kb_nav_ && i == kb_row_) {
@@ -295,6 +381,7 @@ void ContextMenu::draw(render::RenderContext& rc, const Theme& theme) {
             y + kItemHeight * 0.5f + theme.font_size * 0.35f;
         rc.text(items_[i].label, r.x + 16.0f, baseline, label_color);
     }
+    rc.pop_clip();
 }
 
 } // namespace mgui::widgets
