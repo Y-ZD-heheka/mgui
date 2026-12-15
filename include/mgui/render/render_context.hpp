@@ -7,6 +7,7 @@
 #include "mgui/render/frame.hpp"
 
 #include <algorithm>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -161,6 +162,47 @@ public:
     float text_width(std::string_view utf8, float scale = 1.0f) const {
         if (!atlas_ || !atlas_->valid()) return 0.0f;
         return measure_text(utf8, *atlas_, scale);
+    }
+
+    // Returns `utf8` truncated with a trailing "..." so the rendered width
+    // fits within max_w (same advance model as text_width). Text that
+    // already fits is returned unchanged. When even "..." cannot fit, the
+    // longest prefix that fits max_w is returned without a marker: the
+    // result never renders wider than max_w. Truncation only ever happens
+    // at codepoint boundaries (UTF-8 sequences stay intact).
+    std::string ellipsized(std::string_view utf8, float max_w,
+                           float scale = 1.0f) const {
+        if (!atlas_ || !atlas_->valid() || max_w <= 0.0f) return {};
+        if (text_width(utf8, scale) <= max_w) return std::string(utf8);
+        const float dots_w = text_width("...", scale);
+        float pen = 0.0f;
+        size_t i = 0;
+        size_t keep = 0;       // longest prefix whose width + "..." fits
+        size_t keep_plain = 0; // longest prefix that fits (dots too wide)
+        while (i < utf8.size()) {
+            unsigned char c = static_cast<unsigned char>(utf8[i]);
+            size_t seq_len = utf8_seq_len(c);
+            if (seq_len > 1 && i + seq_len <= utf8.size()) {
+                uint32_t cp = decode_utf8(utf8.substr(i, seq_len));
+                i += seq_len;
+                if (cp >= FontAtlas::kFirstChar && cp <= FontAtlas::kLastChar) {
+                    pen += atlas_->glyph(static_cast<char32_t>(cp)).advance *
+                           scale;
+                } else {
+                    pen += atlas_->pixel_size() * 0.5f * scale;
+                }
+            } else {
+                i += 1;
+                if (c >= FontAtlas::kFirstChar && c <= FontAtlas::kLastChar) {
+                    pen += atlas_->glyph(static_cast<char32_t>(c)).advance *
+                           scale;
+                }
+            }
+            if (pen <= max_w) keep_plain = i;
+            if (pen + dots_w <= max_w) keep = i;
+        }
+        if (dots_w > max_w) return std::string(utf8.substr(0, keep_plain));
+        return std::string(utf8.substr(0, keep)) + "...";
     }
 
     void push_clip(float x, float y, float w, float h) {

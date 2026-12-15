@@ -211,6 +211,13 @@ public:
     void set_content_height(float h) { content_height_ = h; }
     float scroll_offset() const { return scroll_; }
 
+    // Sets the vertical scroll offset, clamped to [0, content_height - h].
+    // Children shift by the applied delta so absolute positions (and hit
+    // tests) stay correct -- the vertical twin of set_scroll_x, used by
+    // hosts that re-place children themselves (e.g. to re-clamp after a
+    // content-height change) without losing the scroll state.
+    void set_scroll_y(float y);
+
     // Horizontal scrolling (appended): content wider than the bounds gets a
     // bottom scrollbar; set_scroll_x clamps to [0, content_width - bounds.w]
     // and shifts children so hit tests stay correct. MouseEvent carries no

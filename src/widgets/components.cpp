@@ -456,9 +456,16 @@ void RadioButton::draw(render::RenderContext& rc, const Theme& theme) {
     }
 
     if (!label_.empty()) {
-        float baseline = r.center_y() + theme.font_size * 0.35f;
-        rc.text(label_, r.x + box + theme.padding_small, baseline,
-                enabled ? theme.text : theme.text_dim);
+        // Ellipsized to the space right of the circle: an unclipped label
+        // overruns the widget and paints on top of the neighbour control
+        // (side-by-side radio groups in narrow columns).
+        const float tx = r.x + box + theme.padding_small;
+        const float avail = r.right() - tx;
+        if (avail > 0.0f) {
+            float baseline = r.center_y() + theme.font_size * 0.35f;
+            rc.text(rc.ellipsized(label_, avail), tx, baseline,
+                    enabled ? theme.text : theme.text_dim);
+        }
     }
     Widget::draw(rc, theme);
 }

@@ -108,6 +108,10 @@ struct DemoUI {
     SplitPane* split = nullptr;
     bool split_sized = false; // one-shot set_sizes after first real bounds
     Panel* controls = nullptr;
+    // The controls column scrolls: on short windows the rows below the fold
+    // stay reachable (wheel / thumb) instead of being clipped away.
+    ScrollView* controls_scroll = nullptr;
+    float left_content_h = 0.0f; // content height of the last relayout pass
     Panel* results = nullptr;
     // Left panel: basic controls.
     Button* click_btn = nullptr;
@@ -128,7 +132,10 @@ struct DemoUI {
     Tabs* tabs = nullptr;
     Widget* page_results = nullptr;
     Widget* page_layouts = nullptr;
-    // Results page.
+    // Results page (inside a ScrollView: short pages scroll instead of the
+    // split pane being laid out on top of the help rows).
+    ScrollView* page_scroll = nullptr;
+    float page_content_h = 0.0f;
     Label* result_label = nullptr;
     Label* help1 = nullptr;
     Label* help2 = nullptr;
@@ -182,20 +189,42 @@ void relayout(DemoUI& ui, float w, float h) {
     }
     ui.split->layout_children(); // fresh bounds for the two panels
 
-    // Left panel: vertical stack of controls (panel-local coordinates).
-    const float lw = clamp_ext(ui.controls->bounds().w - 40.0f);
-    const float lx = 20;
-    float ly = 46;
+    // Left panel: the controls live inside a ScrollView, so on short windows
+    // the rows below the fold stay reachable (wheel / thumb) instead of being
+    // clipped away. Rows are placed above the current scroll offset; a stale
+    // offset (panel or content shrank since the last pass) is re-clamped
+    // first so the thumb and the children stay in sync.
+    const float cpw = ui.controls->bounds().w;
+    const float cph = ui.controls->bounds().h;
+    ui.controls_scroll->set_bounds(0, 0, cpw, cph);
+    ui.controls_scroll->set_scroll_y(std::min(ui.controls_scroll->scroll_offset(),
+                                              std::max(0.0f, ui.left_content_h - cph)));
+    const float sy = ui.controls_scroll->scroll_offset();
+    float lw = clamp_ext(cpw - 40.0f);
+    // Narrow column: the symmetric 20px side margins leave 92.7px in a
+    // 620px-wide panel, but "Volume: 40%" measures 105px through the baked
+    // atlas and "Option A" needs 99px with its circle + gap -- short,
+    // complete labels got ellipsized for want of 12px. Narrow mode reclaims
+    // the margins: 12px left (the panel title's indent) and 8px right (the
+    // ScrollView thumb band sits at right-8..right-4, so rows stop short of
+    // it). Genuinely long captions ("Animate progress ...", 325px) still
+    // ellipsize against the reclaimed width.
+    const bool narrow = lw < 210.0f;
+    const float lx = narrow ? 12.0f : 20.0f;
+    if (narrow) lw = clamp_ext(cpw - 20.0f);
+    float ly = 46 - sy;
     ui.click_btn->set_bounds(lx, ly, lw, 40);
     ly += 46;
     ui.click_label->set_bounds(lx, ly, lw, 24);
     ly += 30;
     ui.animate_cb->set_bounds(lx, ly, lw, 28);
     ly += 38;
-    ui.slider->set_bounds(lx, ly, lw, 28);
-    ly += 34;
+    // Add order is label-then-slider: the rendered top-to-bottom order has
+    // to match it (a slider drawn above its own caption read as a bug).
     ui.slider_label->set_bounds(lx, ly, lw, 24);
     ly += 30;
+    ui.slider->set_bounds(lx, ly, lw, 28);
+    ly += 34;
     ui.bar->set_bounds(lx, ly, lw, 16);
     ly += 26;
     ui.stress_btn->set_bounds(lx, ly, lw, 40);
@@ -204,15 +233,28 @@ void relayout(DemoUI& ui, float w, float h) {
     ly += 20;
     ui.name_box->set_bounds(lx, ly, lw, 30);
     ly += 40;
-    ui.radio_a->set_bounds(lx, ly, clamp_ext(lw * 0.45f), 24);
-    ui.radio_b->set_bounds(lx + clamp_ext(lw * 0.5f), ly,
-                           clamp_ext(lw * 0.45f), 24);
-    ly += 34;
+    if (!narrow) {
+        ui.radio_a->set_bounds(lx, ly, clamp_ext(lw * 0.45f), 24);
+        ui.radio_b->set_bounds(lx + clamp_ext(lw * 0.5f), ly,
+                               clamp_ext(lw * 0.45f), 24);
+        ly += 34;
+    } else {
+        // Narrow column: two "Option x" labels (73px each with the circle +
+        // gap = 99px) cannot share one ~46px half-row slot -- their glyphs
+        // interleave. Stack them, each spanning the reclaimed column width
+        // (112.7px at a 620px panel), where circle + label fits in full.
+        ui.radio_a->set_bounds(lx, ly, lw, 24);
+        ui.radio_b->set_bounds(lx, ly + 28, lw, 24);
+        ly += 62;
+    }
     ui.toggle->set_bounds(lx, ly, 60, 28);
     ly += 38;
     ui.combo->set_bounds(lx, ly, clamp_ext(std::min(lw, 220.0f)), 30);
     ly += 44;
     ui.about_btn->set_bounds(lx, ly, lw, 36);
+    ly += 48;
+    ui.controls_scroll->set_content_height(ly);
+    ui.left_content_h = ly;
 
     // Right panel: tabs fill the panel; pages are laid out by Tabs.
     const float rw = clamp_ext(ui.results->bounds().w - 24.0f);
@@ -220,18 +262,30 @@ void relayout(DemoUI& ui, float w, float h) {
         clamp_ext(clamp_ext(ui.results->bounds().h - 52.0f) - Tabs::kBarHeight);
     ui.tabs->set_bounds(12, 40, rw, clamp_ext(ui.results->bounds().h - 52.0f));
 
-    // Results page (page-local; the tab bar sits above the page origin).
-    ui.result_label->set_bounds(16, 12, clamp_ext(rw - 32), 28);
-    ui.help1->set_bounds(16, 48, clamp_ext(rw - 32), 22);
-    ui.help2->set_bounds(16, 74, clamp_ext(rw - 32), 22);
-    ui.help3->set_bounds(16, 100, clamp_ext(rw - 32), 22);
+    // Results page: the rows live inside a ScrollView. The split pane keeps
+    // a usable minimum height; on pages too short for help rows + pane the
+    // page scrolls instead of the pane being laid out on top of the rows
+    // (which made help2/help3 invisible).
+    const float ppw = ui.page_results->bounds().w;
+    const float pph = ui.page_results->bounds().h;
+    ui.page_scroll->set_bounds(0, 0, ppw, pph);
+    ui.page_scroll->set_scroll_y(
+        std::min(ui.page_scroll->scroll_offset(),
+                 std::max(0.0f, ui.page_content_h - pph)));
+    const float py = ui.page_scroll->scroll_offset();
 
-    // Vertical SplitPane: image pane on top, list pane below. The pane keeps
-    // a minimum height on short pages: the text rows above clip (the page
-    // scissors them) instead of squeezing the list out of existence.
-    const float split_top = std::min(132.0f, std::max(8.0f, page_h - 128.0f));
-    ui.res_split->set_bounds(16, split_top, clamp_ext(rw - 32),
-                             clamp_ext(page_h - split_top - 8.0f));
+    // Results page (scroll-local; the tab bar sits above the page origin).
+    ui.result_label->set_bounds(16, 12 - py, clamp_ext(rw - 32), 28);
+    ui.help1->set_bounds(16, 48 - py, clamp_ext(rw - 32), 22);
+    ui.help2->set_bounds(16, 74 - py, clamp_ext(rw - 32), 22);
+    ui.help3->set_bounds(16, 100 - py, clamp_ext(rw - 32), 22);
+
+    // Vertical SplitPane: image pane on top, list pane below. The pane
+    // starts below the help rows and keeps a minimum height; short pages
+    // scroll rather than clip the rows away.
+    const float split_top = 132.0f - py;
+    const float split_h = std::max(page_h - 140.0f, 240.0f);
+    ui.res_split->set_bounds(16, split_top, clamp_ext(rw - 32), split_h);
     if (!ui.res_split_sized) {
         ui.res_split_sized = true;
         ui.res_split->set_stretch(0, 0.0f); // image pane keeps its size...
@@ -239,23 +293,28 @@ void relayout(DemoUI& ui, float w, float h) {
         ui.res_split->set_sizes({340.0f, 340.0f});
     }
     ui.res_split->layout_children();
+    ui.page_scroll->set_content_height(132.0f + split_h + 8.0f);
+    ui.page_content_h = 132.0f + split_h + 8.0f;
 
     // Image pane (panel-local; the panel title occupies the top strip).
     const float iw = ui.image_panel->bounds().w;
     const float ih = ui.image_panel->bounds().h;
-    // On short panes the caption strip is overlapped by the content instead
-    // of squeezing the image/list to nothing.
+    // Panes too short for the caption strip (drag-collapsed) hide the
+    // caption and start the image below the title band: the image must
+    // never paint over the panel header or the caption row.
     const bool img_cap = ih >= 90.0f;
+    ui.image_caption->visible = img_cap;
     ui.image_caption->set_bounds(12, 36, clamp_ext(iw - 24), 22);
-    ui.image_view->set_bounds(12, img_cap ? 64.0f : 8.0f, clamp_ext(iw - 24),
-                              clamp_ext(ih - (img_cap ? 76.0f : 16.0f)));
+    ui.image_view->set_bounds(12, img_cap ? 64.0f : 34.0f, clamp_ext(iw - 24),
+                              clamp_ext(ih - (img_cap ? 76.0f : 42.0f)));
 
-    // List pane.
+    // List pane: same rule -- on collapsed panes the list still starts
+    // below the title band so the panel header stays visible.
     const float lw2 = ui.list_panel->bounds().w;
     const float lh2 = ui.list_panel->bounds().h;
     const bool list_cap = lh2 >= 90.0f;
-    ui.list->set_bounds(8, list_cap ? 38.0f : 8.0f, clamp_ext(lw2 - 16),
-                        clamp_ext(lh2 - (list_cap ? 46.0f : 16.0f)));
+    ui.list->set_bounds(8, list_cap ? 38.0f : 34.0f, clamp_ext(lw2 - 16),
+                        clamp_ext(lh2 - (list_cap ? 46.0f : 42.0f)));
 
     // Layouts page.
     ui.grid_title->set_bounds(16, 10, clamp_ext(rw - 32), 24);
@@ -380,33 +439,39 @@ int main(int argc, char** argv) {
     ui.split = ui.main_area->add_child<SplitPane>();
     ui.split->tooltip = "Drag the divider to resize the columns.";
     ui.controls = ui.split->add_child<Panel>("Controls");
+    // The control rows live inside a ScrollView (fills the panel): short
+    // windows scroll them into reach instead of clipping them away.
+    ui.controls_scroll = ui.controls->add_child<ScrollView>();
     ui.results = ui.split->add_child<Panel>("Components & Layouts");
 
     // ---- Left panel: basic controls ----
-    ui.click_btn = ui.controls->add_child<Button>("Click me", [&] {
+    ui.click_btn = ui.controls_scroll->add_child<Button>("Click me", [&] {
         int c = state.click_count.fetch_add(1) + 1;
         char buf[64];
         std::snprintf(buf, sizeof(buf), "Clicks: %d", c);
         ui.click_label->set_text(buf);
     });
 
-    ui.click_label = ui.controls->add_child<Label>("Clicks: 0", TextAlign::Left);
+    ui.click_label =
+        ui.controls_scroll->add_child<Label>("Clicks: 0", TextAlign::Left);
 
-    ui.animate_cb = ui.controls->add_child<Checkbox>(
+    ui.animate_cb = ui.controls_scroll->add_child<Checkbox>(
         "Animate progress (continuous rendering)", false,
         [&state](bool v) { state.animate.store(v); });
 
-    ui.slider_label = ui.controls->add_child<Label>("Volume: 40%", TextAlign::Left);
-    ui.slider = ui.controls->add_child<Slider>(0.4f, [&ui](float v) {
+    ui.slider_label =
+        ui.controls_scroll->add_child<Label>("Volume: 40%", TextAlign::Left);
+    ui.slider = ui.controls_scroll->add_child<Slider>(0.4f, [&ui](float v) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "Volume: %.0f%%", v * 100.0f);
         ui.slider_label->set_text(buf);
     });
 
-    ui.bar = ui.controls->add_child<AnimatedBar>();
+    ui.bar = ui.controls_scroll->add_child<AnimatedBar>();
     ui.bar->enabled_fn = [&state] { return state.animate.load(); };
 
-    ui.stress_btn = ui.controls->add_child<Button>("Stress thread pool", [&] {
+    ui.stress_btn =
+        ui.controls_scroll->add_child<Button>("Stress thread pool", [&] {
         if (state.stress_running.load()) return;
         state.stress_running.store(true);
         state.ui_dirty.store(true);
@@ -444,41 +509,47 @@ int main(int argc, char** argv) {
     });
 
     // ---- Left panel: new components ----
-    ui.sep = ui.controls->add_child<Separator>();
+    ui.sep = ui.controls_scroll->add_child<Separator>();
 
-    ui.name_box = ui.controls->add_child<TextBox>("Type your name...", nullptr);
+    ui.name_box =
+        ui.controls_scroll->add_child<TextBox>("Type your name...", nullptr);
     ui.name_box->focusable = true;
 
-    ui.radio_a = ui.controls->add_child<RadioButton>("Option A", "demo");
-    ui.radio_b = ui.controls->add_child<RadioButton>("Option B", "demo");
+    ui.radio_a = ui.controls_scroll->add_child<RadioButton>("Option A", "demo");
+    ui.radio_b = ui.controls_scroll->add_child<RadioButton>("Option B", "demo");
     ui.radio_a->set_checked(true);
 
-    ui.toggle = ui.controls->add_child<ToggleSwitch>(false, nullptr);
+    ui.toggle = ui.controls_scroll->add_child<ToggleSwitch>(false, nullptr);
 
     const std::vector<std::string> sizes{"Small", "Medium", "Large"};
-    ui.combo = ui.controls->add_child<ComboBox>(sizes, nullptr);
+    ui.combo = ui.controls_scroll->add_child<ComboBox>(sizes, nullptr);
 
-    ui.about_btn = ui.controls->add_child<Button>("Show dialog (modal)", open_about);
+    ui.about_btn =
+        ui.controls_scroll->add_child<Button>("Show dialog (modal)", open_about);
 
     // ---- Right panel: tabs with two pages ----
     const std::vector<std::string> tab_titles{"Results", "Layouts"};
     ui.tabs = ui.results->add_child<Tabs>(tab_titles);
 
     ui.page_results = ui.tabs->add_child<Widget>();
-    ui.result_label = ui.page_results->add_child<Label>("Idle.", TextAlign::Left);
-    ui.help1 = ui.page_results->add_child<Label>(
+    // The page content scrolls: on short pages the help rows and the split
+    // pane cannot both fit, so the page scrolls instead of overlapping.
+    ui.page_scroll = ui.page_results->add_child<ScrollView>();
+    ui.result_label =
+        ui.page_scroll->add_child<Label>("Idle.", TextAlign::Left);
+    ui.help1 = ui.page_scroll->add_child<Label>(
         "F12 screenshot   F11 record   F3 stats   F2 widget bounds",
         TextAlign::Left);
-    ui.help2 = ui.page_results->add_child<Label>(
+    ui.help2 = ui.page_scroll->add_child<Label>(
         "Hover/press animations · focus rings via Tab · shadows & gradients · "
         "drag the splitter handles.",
         TextAlign::Left);
-    ui.help3 = ui.page_results->add_child<Label>(
+    ui.help3 = ui.page_scroll->add_child<Label>(
         "Frames render lazily: idle UI costs ~0% CPU.", TextAlign::Left);
 
     // Vertical SplitPane: image pane above the list pane; drag the handle
     // to trade vertical space (QSplitter model, collapsible panes).
-    ui.res_split = ui.page_results->add_child<SplitPane>(
+    ui.res_split = ui.page_scroll->add_child<SplitPane>(
         SplitPane::Orientation::Vertical);
     ui.res_split->tooltip = "Drag vertically to resize the image / list panes.";
     ui.image_panel = ui.res_split->add_child<Panel>(

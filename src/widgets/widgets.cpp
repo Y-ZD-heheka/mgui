@@ -498,12 +498,16 @@ float Label::text_width_for(const render::FontAtlas& atlas) const {
 void Label::draw(render::RenderContext& rc, const Theme& theme) {
     RectF r = absolute_bounds();
     render::Color c = color_.a != 0 ? color_ : theme.text;
-    float tw = rc.text_width(text_);
+    // Text wider than the bounds is ellipsized instead of spilling past
+    // them: a clipped-mid-word tail at the panel/window edge reads as a
+    // layout bug, "…" marks the truncation explicitly.
+    const std::string shown = rc.ellipsized(text_, r.w);
+    float tw = rc.text_width(shown);
     float x = r.x;
     if (align_ == TextAlign::Center) x = r.center_x() - tw * 0.5f;
     else if (align_ == TextAlign::Right) x = r.right() - tw;
     float baseline = r.center_y() + theme.font_size * 0.35f;
-    rc.text(text_, x, baseline, c);
+    rc.text(shown, x, baseline, c);
     Widget::draw(rc, theme);
 }
 
@@ -532,14 +536,19 @@ void Button::draw(render::RenderContext& rc, const Theme& theme) {
     rc.gradient_rect(r.x, r.y, r.w, r.h, top, bottom,
                      render::GradientDir::Vertical, theme.radius_small);
 
-    float tw = rc.text_width(text_);
+    // The label never paints outside the button rect: a caption wider than
+    // the button (narrow windows) is ellipsized to the inner width instead
+    // of overflowing onto the panel background on both sides.
+    const float avail = std::max(0.0f, r.w - 2.0f * theme.padding_small);
+    const std::string shown = rc.ellipsized(text_, avail);
+    float tw = rc.text_width(shown);
     float tx = r.center_x() - tw * 0.5f;
     float baseline = r.center_y() + theme.font_size * 0.35f;
     render::Color fg = enabled
                            ? theme.button_fg
                            : lerp_color(theme.text, theme.panel,
                                         theme.disabled_text_mix);
-    rc.text(text_, tx, baseline, fg);
+    rc.text(shown, tx, baseline, fg);
 
     Widget::draw(rc, theme);
 }
@@ -624,12 +633,17 @@ void Checkbox::draw(render::RenderContext& rc, const Theme& theme) {
     }
 
     if (!label_.empty()) {
-        float tw = rc.text_width(label_);
-        float tx = r.x + box + theme.padding_small;
-        // Keep the label inside the widget bounds.
-        if (tx + tw > r.right()) tx = r.right() - tw;
-        float baseline = r.center_y() + theme.font_size * 0.35f;
-        rc.text(label_, tx, baseline, enabled ? theme.text : theme.text_dim);
+        // The label always starts right of the box; when it is wider than
+        // the space left, it is ellipsized to fit (shifting it left to
+        // "keep it inside the bounds" would draw the box on top of the
+        // label's middle and hide its leading words entirely).
+        const float tx = r.x + box + theme.padding_small;
+        const float avail = r.right() - tx;
+        if (avail > 0.0f) {
+            const std::string shown = rc.ellipsized(label_, avail);
+            float baseline = r.center_y() + theme.font_size * 0.35f;
+            rc.text(shown, tx, baseline, enabled ? theme.text : theme.text_dim);
+        }
     }
     Widget::draw(rc, theme);
 }
@@ -922,6 +936,20 @@ void ScrollView::set_scroll_x(float x) {
     request_invalidate();
 }
 
+void ScrollView::set_scroll_y(float y) {
+    const float max_scroll = std::max(0.0f, content_height_ - bounds().h);
+    const float clamped = std::clamp(y, 0.0f, max_scroll);
+    const float delta = clamped - scroll_;
+    if (delta == 0.0f) return;
+
+    // Shift children so absolute positions (and hit tests) stay correct.
+    scroll_ = clamped;
+    for (auto& child : children_) {
+        child->bounds().y -= delta;
+    }
+    request_invalidate();
+}
+
 void ScrollView::draw(render::RenderContext& rc, const Theme& theme) {
     RectF r = absolute_bounds();
     rc.push_clip(r.x, r.y, r.w, r.h);
@@ -1026,15 +1054,7 @@ bool ScrollView::on_mouse(const MouseEvent& ev) {
                 if (travel > 0.0f && ms > 0.0f) {
                     const float delta =
                         (ev.pos.y - drag_grab_.y) / travel * ms;
-                    const float old = scroll_;
-                    scroll_ = std::clamp(drag_start_scroll_ + delta, 0.0f, ms);
-                    const float applied = scroll_ - old;
-                    if (applied != 0.0f) {
-                        for (auto& child : children_) {
-                            child->bounds().y -= applied;
-                        }
-                        request_invalidate();
-                    }
+                    set_scroll_y(drag_start_scroll_ + delta);
                 }
                 return true;
             }
@@ -1059,18 +1079,9 @@ bool ScrollView::on_mouse(const MouseEvent& ev) {
             const float max_scroll = std::max(0.0f, content_height_ - r.h);
             if (max_scroll <= 0.0f) return false;
 
-            float old = scroll_;
-            scroll_ = std::clamp(scroll_ - ev.scroll_delta * 40.0f, 0.0f,
-                                 max_scroll);
-            const float delta = scroll_ - old;
-            if (delta == 0.0f) return true;
-
-            // Shift children so absolute positions (and hit tests) stay
-            // correct.
-            for (auto& child : children_) {
-                child->bounds().y -= delta; // non-const bounds() overload
-            }
-            request_invalidate();
+            // set_scroll_y clamps and shifts the children by the applied
+            // delta (single code path with thumb drags).
+            set_scroll_y(scroll_ - ev.scroll_delta * 40.0f);
             return true;
         }
     }
