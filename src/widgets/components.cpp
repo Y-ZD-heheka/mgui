@@ -115,6 +115,61 @@ Widget* top_of(Widget* w) {
     return w;
 }
 
+// ---- Popup placement helpers ----
+//
+// ComboBox / MenuBar dropdowns hang below their anchor unconditionally, so
+// near the window bottom/right edge they used to extend past the client area
+// (mouse events carry client coordinates only): the overflowing rows were
+// neither visible nor clickable. These helpers apply the same rule as
+// ContextMenu::layout_popup -- clamp into the root client area.
+
+// Absolute bounds of the topmost widget: the client area popups clamp into.
+RectF root_client(Widget* w) { return top_of(w)->absolute_bounds(); }
+
+// Sum of the bounds along the parent chain above `w` (excluding w itself):
+// the absolute position of w's own bounds origin. Same conversion ContextMenu
+// uses when it set_bounds()s in absolute coordinates.
+Vec2 chain_offset(Widget* w) {
+    Vec2 off{0.0f, 0.0f};
+    for (Widget* p = w->parent; p; p = p->parent) {
+        off.x += p->bounds().x;
+        off.y += p->bounds().y;
+    }
+    return off;
+}
+
+// Clamp a desired absolute popup rect (hanging `gap` below `anchor`) into the
+// client area. Vertical: when it does not fit below the anchor and there is
+// room above it (same gap), flip above; otherwise shift inside (pinned to the
+// client top when it is taller than the client -- scrolling is out of scope).
+// Horizontal: always clamped inside; a popup at least as wide as the client
+// pins to the client left (ContextMenu's rule).
+RectF clamp_popup_rect(RectF want, const RectF& anchor, const RectF& client,
+                       float gap) {
+    if (client.w <= 0.0f || client.h <= 0.0f) return want;
+    float x = (want.w >= client.w)
+                  ? client.x
+                  : std::clamp(want.x, client.x, client.right() - want.w);
+    float y = want.y;
+    if (y + want.h > client.bottom()) {
+        const float room_above = anchor.y - client.y - gap;
+        if (room_above >= want.h) {
+            y = anchor.y - gap - want.h; // flip above the anchor
+        } else {
+            y = (want.h >= client.h) ? client.y : client.bottom() - want.h;
+        }
+    }
+    return RectF{x, y, want.w, want.h};
+}
+
+// Place a child popup at the desired absolute rect, converting back to the
+// parent-relative coordinates set_bounds() expects.
+void place_popup_absolute(Widget* popup, const RectF& abs_rect) {
+    const Vec2 off = chain_offset(popup);
+    popup->set_bounds(abs_rect.x - off.x, abs_rect.y - off.y, abs_rect.w,
+                      abs_rect.h);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -654,7 +709,15 @@ void ComboBox::draw(render::RenderContext& rc, const Theme& theme) {
         }
         float w = std::max(r.w, widest + 40.0f);
         float h = static_cast<float>(items_.size()) * kRowHeight + 8.0f;
-        popup_->set_bounds(0.0f, r.h + 4.0f, w, h);
+        // Hang below the header with a 4px gap, clamped into the root client
+        // area: near the bottom/right edge the popup flips above the anchor
+        // or shifts inside instead of hanging off-window (rows stay
+        // reachable -- mouse events only carry client coordinates).
+        constexpr float kGap = 4.0f;
+        const RectF want{r.x, r.bottom() + kGap, w, h};
+        const RectF placed =
+            clamp_popup_rect(want, r, root_client(this), kGap);
+        place_popup_absolute(popup_, placed);
     }
 }
 
@@ -1015,7 +1078,14 @@ void MenuBar::draw(render::RenderContext& rc, const Theme& theme) {
         // Position below the owning title (menu_widths_ gives its span).
         float ox = r.x + theme.padding_small;
         for (size_t i = 0; i < open_menu_; ++i) ox += menu_widths_[i];
-        popup_->set_bounds(ox - r.x, kBarHeight, w, h);
+        // Clamped into the root client area (same rule as ContextMenu): a
+        // dropdown near the right edge shifts left, one taller than the space
+        // below stays pinned inside instead of hanging off-window, so every
+        // row remains visible and clickable.
+        const RectF want{ox, r.y + kBarHeight, w, h};
+        const RectF placed =
+            clamp_popup_rect(want, r, root_client(this), 0.0f);
+        place_popup_absolute(popup_, placed);
     }
 }
 
