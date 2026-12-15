@@ -1079,6 +1079,20 @@ void ScrollView::draw(render::RenderContext& rc, const Theme& theme) {
 }
 
 void ScrollView::on_update(float dt) {
+    // Re-clamp the scroll offsets against the current content size and
+    // viewport. set_content_height/set_content_width and set_bounds are
+    // plain setters, so shrinking the content (or growing the viewport
+    // past it) can leave scroll_ above the new max_scroll: the thumb
+    // disappears while the children stay stuck at the stale offset,
+    // entirely off screen with no way back through the UI. Feeding the
+    // current offset back through set_scroll_{x,y} re-clamps to
+    // [0, max_scroll] (zero when max_scroll <= 0) and shifts the children
+    // by the applied delta, keeping scroll_offset(), the children and the
+    // thumb consistent again. WidgetRoot::update pumps every descendant
+    // each frame, so a stale offset never survives one frame.
+    set_scroll_y(scroll_);
+    set_scroll_x(scroll_x_);
+
     // The mouse may leave without sending us another Move (e.g. onto an
     // overlapping sibling): drop the thumb hover when the root's hover
     // target is no longer this widget or one of its descendants.
@@ -1168,7 +1182,14 @@ bool ScrollView::on_mouse(const MouseEvent& ev) {
         }
         case MouseEventType::Scroll: {
             const float max_scroll = std::max(0.0f, content_height_ - r.h);
-            if (max_scroll <= 0.0f) return false;
+            if (max_scroll <= 0.0f) {
+                // Content fits the viewport: nothing to scroll, but clear
+                // any stale offset left over from an earlier layout (e.g.
+                // the content shrank after scrolling) so the wheel is not
+                // dead when the content/viewport changes again.
+                set_scroll_y(0.0f);
+                return false;
+            }
 
             // set_scroll_y clamps and shifts the children by the applied
             // delta (single code path with thumb drags).

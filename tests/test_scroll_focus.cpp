@@ -26,7 +26,122 @@ KeyEvent key(Key k, uint8_t mods = ModNone) {
     return ev;
 }
 
+MouseEvent wheel(float delta, float x = 150.0f, float y = 50.0f) {
+    MouseEvent ev;
+    ev.type = MouseEventType::Scroll;
+    ev.button = MouseButton::Left;
+    ev.pos = {x, y};
+    ev.scroll_delta = delta;
+    return ev;
+}
+
 } // namespace
+
+// ---------------------------------------------------------------------------
+// ScrollView: scroll-offset re-clamping after content/viewport changes
+// ---------------------------------------------------------------------------
+
+TEST(ScrollViewClampTest, ContentShrinkResetsScrollAndChildren) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* sv = root.add_child<ScrollView>();
+    sv->set_bounds(0, 0, 300, 100);
+    sv->set_content_height(500);
+    auto* child = sv->add_child<TextBox>();
+    child->set_bounds(0, 0, 300, 500);
+
+    // Wheel up 10 notches: scroll_ reaches 400 (max_scroll = 500 - 100)
+    // and the children are shifted to -400 by the applied deltas.
+    for (int i = 0; i < 10; ++i) {
+        EXPECT_TRUE(root.dispatch_mouse(wheel(-1.0f)));
+    }
+    ASSERT_FLOAT_EQ(sv->scroll_offset(), 400.0f);
+    ASSERT_FLOAT_EQ(child->bounds().y, -400.0f);
+
+    // Content shrinks below the viewport: the stale offset must be clamped
+    // to zero (children back to y = 0, not stranded at -400) on the next
+    // update, instead of lingering off screen with the thumb gone.
+    sv->set_content_height(50);
+    sv->on_update(1.0f / 60.0f);
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 0.0f);
+    EXPECT_FLOAT_EQ(child->bounds().y, 0.0f);
+}
+
+TEST(ScrollViewClampTest, ViewportGrownPastContentResetsScroll) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 800);
+    auto* sv = root.add_child<ScrollView>();
+    sv->set_bounds(0, 0, 300, 100);
+    sv->set_content_height(500);
+    auto* child = sv->add_child<TextBox>();
+    child->set_bounds(0, 0, 300, 500);
+
+    sv->set_scroll_y(300);
+    ASSERT_FLOAT_EQ(sv->scroll_offset(), 300.0f);
+    ASSERT_FLOAT_EQ(child->bounds().y, -300.0f);
+
+    // Viewport grows past the content: max_scroll <= 0, offset clamps to 0.
+    sv->set_bounds(0, 0, 300, 600);
+    sv->on_update(1.0f / 60.0f);
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 0.0f);
+    EXPECT_FLOAT_EQ(child->bounds().y, 0.0f);
+}
+
+TEST(ScrollViewClampTest, WheelStillScrollsAfterClampFix) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* sv = root.add_child<ScrollView>();
+    sv->set_bounds(0, 0, 300, 100);
+    sv->set_content_height(500); // max_scroll = 400
+
+    // No regression: wheel events still move the offset within [0, 400].
+    EXPECT_TRUE(root.dispatch_mouse(wheel(-1.0f))); // up 40
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 40.0f);
+    for (int i = 0; i < 20; ++i) root.dispatch_mouse(wheel(-1.0f));
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 400.0f); // clamped at max
+    EXPECT_TRUE(root.dispatch_mouse(wheel(1.0f))); // back down
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 360.0f);
+    for (int i = 0; i < 20; ++i) root.dispatch_mouse(wheel(1.0f));
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 0.0f); // clamped at 0
+
+    // Content fits the viewport now: no stale offset, wheel not consumed.
+    sv->set_content_height(50);
+    sv->on_update(1.0f / 60.0f);
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 0.0f);
+    EXPECT_FALSE(root.dispatch_mouse(wheel(-1.0f)));
+}
+
+TEST(ScrollViewClampTest, WheelAliveImmediatelyAfterClamp) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* sv = root.add_child<ScrollView>();
+    sv->set_bounds(0, 0, 300, 100);
+    sv->set_content_height(500);
+
+    // Scroll to the bottom, shrink the content (clamped to 0 on update),
+    // then grow it again: the wheel must work immediately afterwards --
+    // the "wheel dead" state from the audit is gone.
+    for (int i = 0; i < 10; ++i) root.dispatch_mouse(wheel(-1.0f));
+    ASSERT_FLOAT_EQ(sv->scroll_offset(), 400.0f);
+
+    sv->set_content_height(50);
+    sv->on_update(1.0f / 60.0f);
+    ASSERT_FLOAT_EQ(sv->scroll_offset(), 0.0f);
+
+    sv->set_content_height(500);
+    sv->on_update(1.0f / 60.0f);
+    EXPECT_TRUE(root.dispatch_mouse(wheel(-1.0f)));
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 40.0f); // changed from 0
+
+    // A wheel event on a since-shrunk content clears the stale offset on
+    // its own, even without an intervening update frame.
+    for (int i = 0; i < 10; ++i) root.dispatch_mouse(wheel(-1.0f));
+    ASSERT_FLOAT_EQ(sv->scroll_offset(), 400.0f);
+    sv->set_content_height(50); // stale scroll_ = 400, no update yet
+    ASSERT_FLOAT_EQ(sv->scroll_offset(), 400.0f);
+    EXPECT_FALSE(root.dispatch_mouse(wheel(-1.0f))); // nothing to scroll
+    EXPECT_FLOAT_EQ(sv->scroll_offset(), 0.0f);      // stale offset cleared
+}
 
 // ---------------------------------------------------------------------------
 // ScrollView: horizontal clamping
