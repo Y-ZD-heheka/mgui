@@ -622,6 +622,17 @@ bool Button::on_mouse(const MouseEvent& ev) {
     return false;
 }
 
+bool Button::on_key(const KeyEvent& ev) {
+    if (!enabled || !ev.down) return false;
+    if (ev.key == Key::Enter || ev.key == Key::Space) {
+        // Same click path as a mouse release / dialog default button:
+        // trigger() replays the press animation and fires on_click_.
+        trigger();
+        return true;
+    }
+    return false;
+}
+
 void Button::on_update(float dt) {
     const float ms = root_motion_scale();
     // Press-in is snappier than press-out (E5); motion_scale 0 -> instant.
@@ -710,6 +721,19 @@ bool Checkbox::on_mouse(const MouseEvent& ev) {
         pressing_ = false;
         press_t_.target = 0.0f;
         if (inside) set_checked(!checked_, true);
+        return true;
+    }
+    return false;
+}
+
+bool Checkbox::on_key(const KeyEvent& ev) {
+    if (!enabled || !ev.down) return false;
+    if (ev.key == Key::Enter || ev.key == Key::Space) {
+        // One-shot press flash mirroring the mouse press (the check fill
+        // eases back from accent_pressed once), then toggle.
+        press_t_.value = 1.0f;
+        press_t_.target = 0.0f;
+        set_checked(!checked_, true);
         return true;
     }
     return false;

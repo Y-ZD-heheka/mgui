@@ -85,6 +85,10 @@ public:
 
     void draw(render::RenderContext& rc, const Theme& theme) override;
     bool on_mouse(const MouseEvent& ev) override;
+    // Keyboard activation (key-down only): Space/Enter select this button
+    // (set_checked(true), unchecking the rest of the group), replaying the
+    // one-shot press flash the mouse press shows.
+    bool on_key(const KeyEvent& ev) override;
     void on_update(float dt) override;
     bool is_animating() const override {
         return !hover_t_.settled() || !press_t_.settled();
@@ -116,6 +120,8 @@ public:
 
     void draw(render::RenderContext& rc, const Theme& theme) override;
     bool on_mouse(const MouseEvent& ev) override;
+    // Keyboard activation (key-down only): Space/Enter toggle the switch.
+    bool on_key(const KeyEvent& ev) override;
     void on_update(float dt) override;
     bool is_animating() const override {
         return !knob_.settled() || !hover_t_.settled();
@@ -148,8 +154,19 @@ public:
 
     void draw(render::RenderContext& rc, const Theme& theme) override;
     bool on_mouse(const MouseEvent& ev) override;
+    // Keyboard operation (key-down only):
+    //   closed: Down/Enter/Space open the popup;
+    //   open:   Up/Down move the highlighted row (clamped to the list),
+    //           Enter/Space commit the highlighted row (pick) and close,
+    //           Escape closes without changing the selection.
+    bool on_key(const KeyEvent& ev) override;
     void on_update(float dt) override;
     bool is_animating() const override { return !hover_t_.settled(); }
+
+    // Row the keyboard highlight sits on: selected() until Up/Down engage
+    // it (or while the popup is closed), then any index in [0, items-1].
+    // ComboPopup draws the highlight band from this.
+    size_t highlighted() const { return kb_nav_ ? kb_row_ : selected_; }
 
     // Called by the popup when a row is clicked.
     void pick(size_t index);
@@ -165,6 +182,11 @@ private:
     Widget* popup_ = nullptr; // ComboPopup child, created lazily
     std::function<void(size_t, const std::string&)> on_select_;
     Tween hover_t_; // header hover (closed state bg toward control_hover)
+    // Keyboard-highlight state: kb_row_ is the highlighted row, valid while
+    // the popup is open; kb_nav_ arms once arrow keys are used so a
+    // mouse-only session never shows the band (frames stay identical).
+    size_t kb_row_ = 0;
+    bool kb_nav_ = false;
 };
 
 // Internal overlay list drawn by ComboBox. Not part of the public API.
@@ -232,6 +254,12 @@ public:
         std::function<void()> action;
     };
 
+    // Focusable so the bar joins the Tab ring and keeps focus after a mouse
+    // click opened a menu (keyboard continuation). Note MenuBar::draw does
+    // not emit the focus ring (it never calls Widget::draw), so focusing it
+    // has no visual side effect.
+    MenuBar() { focusable = true; }
+
     void add_menu(std::string title, std::vector<Item> items);
     size_t menu_count() const { return menus_.size(); }
     bool has_open_menu() const { return open_menu_ != static_cast<size_t>(-1); }
@@ -242,8 +270,20 @@ public:
 
     void draw(render::RenderContext& rc, const Theme& theme) override;
     bool on_mouse(const MouseEvent& ev) override;
+    // Keyboard operation (key-down only):
+    //   no menu open: Down/Enter/Space open the first menu;
+    //   open:         Up/Down move the highlighted item (clamped),
+    //                 Enter/Space activate it (closes the menu first, same
+    //                 order as the mouse path), Escape closes without
+    //                 activating.
+    bool on_key(const KeyEvent& ev) override;
     void on_update(float dt) override;
     bool is_animating() const override;
+
+    // Item the keyboard highlight sits on inside the open menu: 0 until
+    // Up/Down engage it, then any index in [0, item count - 1]. MenuBar's
+    // Popup draws the highlight band from this (only once engaged).
+    size_t highlighted() const { return kb_nav_ ? kb_row_ : 0; }
 
     // Internal overlay dropdown.
     class Popup : public Widget {
@@ -278,6 +318,12 @@ private:
     size_t open_menu_ = static_cast<size_t>(-1);
     Popup* popup_ = nullptr;
     Tween open_t_; // open-item highlight fade-in/out
+    // Keyboard-highlight state inside the open menu: kb_row_ is the
+    // highlighted item, kb_nav_ arms once arrow keys are used so a
+    // mouse-only session never shows the band (frames stay identical).
+    // Both reset on open_menu/close_menu.
+    size_t kb_row_ = 0;
+    bool kb_nav_ = false;
 };
 
 // ---------------------------------------------------------------------------

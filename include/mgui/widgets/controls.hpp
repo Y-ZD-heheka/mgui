@@ -56,6 +56,9 @@ public:
 
     void draw(render::RenderContext& rc, const Theme& theme) override;
     bool on_mouse(const MouseEvent& ev) override;
+    // Keyboard activation (key-down only): Enter/Space fire trigger(), the
+    // same click path the mouse release and a dialog's default button use.
+    bool on_key(const KeyEvent& ev) override;
     void on_update(float dt) override;
     // Covers BOTH tweens: a still-settling hover_t_ must keep lazy rendering
     // ticking, otherwise the hover animation freezes mid-way.
@@ -96,6 +99,9 @@ public:
 
     void draw(render::RenderContext& rc, const Theme& theme) override;
     bool on_mouse(const MouseEvent& ev) override;
+    // Keyboard activation (key-down only): Space/Enter toggle checked,
+    // replaying the one-shot press flash the mouse press shows.
+    bool on_key(const KeyEvent& ev) override;
     void on_update(float dt) override;
     bool is_animating() const override {
         return !hover_t_.settled() || !press_t_.settled();

@@ -489,6 +489,20 @@ bool RadioButton::on_mouse(const MouseEvent& ev) {
     return false;
 }
 
+bool RadioButton::on_key(const KeyEvent& ev) {
+    if (!enabled || !ev.down) return false;
+    if (ev.key == Key::Enter || ev.key == Key::Space) {
+        // One-shot press flash mirroring the mouse press (the dot eases
+        // back from accent_pressed once), then select: set_checked(true)
+        // unchecks the rest of the group.
+        press_t_.value = 1.0f;
+        press_t_.target = 0.0f;
+        set_checked(true, true);
+        return true;
+    }
+    return false;
+}
+
 void RadioButton::on_update(float dt) {
     const float ms = root_motion_scale();
     hover_t_.speed = 14.0f * ms;
@@ -553,6 +567,15 @@ bool ToggleSwitch::on_mouse(const MouseEvent& ev) {
     return false;
 }
 
+bool ToggleSwitch::on_key(const KeyEvent& ev) {
+    if (!enabled || !ev.down) return false;
+    if (ev.key == Key::Enter || ev.key == Key::Space) {
+        set_on(!on_, true);
+        return true;
+    }
+    return false;
+}
+
 void ToggleSwitch::on_update(float dt) {
     const float ms = root_motion_scale();
     knob_.update(dt);
@@ -581,8 +604,14 @@ void ComboBox::set_selected(size_t i, bool notify) {
 void ComboBox::open(bool v) {
     if (open_ == v) return;
     open_ = v;
-    if (v && !popup_) {
-        popup_ = add_child<ComboPopup>(this);
+    if (v) {
+        // Keyboard highlight starts on the selected row; arrow keys engage
+        // it from there (the popup band only draws once engaged).
+        kb_nav_ = false;
+        kb_row_ = selected_;
+        if (!popup_) {
+            popup_ = add_child<ComboPopup>(this);
+        }
     }
     if (popup_) popup_->visible = v;
     request_invalidate();
@@ -644,6 +673,45 @@ bool ComboBox::on_mouse(const MouseEvent& ev) {
     return false;
 }
 
+bool ComboBox::on_key(const KeyEvent& ev) {
+    if (!enabled || !ev.down) return false;
+    if (!open_) {
+        // Closed: Down/Enter/Space open the popup. Up is not an opener
+        // (matches the acceptance contract); it keeps bubbling.
+        if (ev.key == Key::Down || ev.key == Key::Enter ||
+            ev.key == Key::Space) {
+            open(true);
+            return true;
+        }
+        return false;
+    }
+    const size_t n = items_.size();
+    switch (ev.key) {
+        case Key::Down:
+            kb_nav_ = true;
+            if (kb_row_ + 1 < n) ++kb_row_;
+            request_invalidate();
+            return true;
+        case Key::Up:
+            kb_nav_ = true;
+            if (kb_row_ > 0) --kb_row_;
+            request_invalidate();
+            return true;
+        case Key::Enter:
+        case Key::Space:
+            // Commit the highlighted row (no-op select when it is already
+            // the selected one) and close.
+            pick(highlighted());
+            return true;
+        case Key::Escape:
+            // Close without touching the selection.
+            open(false);
+            return true;
+        default:
+            return false;
+    }
+}
+
 void ComboPopup::sync_row_tweens() {
     if (row_tweens_.size() != owner_->items().size()) {
         row_tweens_.resize(owner_->items().size());
@@ -664,6 +732,14 @@ void ComboPopup::draw(render::RenderContext& rc, const Theme& theme) {
     for (size_t i = 0; i < owner_->items().size(); ++i) {
         float y = r.y + row_top_inset_ +
                 static_cast<float>(i) * ComboBox::kRowHeight;
+        // Keyboard highlight (Up/Down while open): solid control_hover band.
+        // highlighted() equals selected() until arrow keys engage, and the
+        // selected row keeps its accent fill, so a mouse-only session draws
+        // no extra band (frames stay identical).
+        if (i == owner_->highlighted() && i != owner_->selected()) {
+            rc.solid_rect(r.x + 2.0f, y, r.w - 4.0f, ComboBox::kRowHeight,
+                          theme.control_hover, theme.radius_tiny);
+        }
         // Row hover: full-row rect fading in via the per-row tween (E1).
         if (row_tweens_[i].value > 0.001f && i != owner_->selected()) {
             render::Color hover_bg = lerp_color(
@@ -887,6 +963,10 @@ void MenuBar::add_menu(std::string title, std::vector<Item> items) {
 void MenuBar::open_menu(size_t index) {
     if (index >= menus_.size()) return;
     open_menu_ = index;
+    // Keyboard highlight resets per open: row 0, band un-armed until arrow
+    // keys engage (mouse-only sessions keep their identical frames).
+    kb_nav_ = false;
+    kb_row_ = 0;
     if (!popup_) popup_ = add_child<Popup>(this);
     popup_->visible = true;
     request_invalidate();
@@ -894,6 +974,8 @@ void MenuBar::open_menu(size_t index) {
 
 void MenuBar::close_menu() {
     open_menu_ = static_cast<size_t>(-1);
+    kb_nav_ = false;
+    kb_row_ = 0;
     if (popup_) popup_->visible = false;
     request_invalidate();
 }
@@ -984,6 +1066,49 @@ bool MenuBar::on_mouse(const MouseEvent& ev) {
     return false;
 }
 
+bool MenuBar::on_key(const KeyEvent& ev) {
+    if (!enabled || !ev.down) return false;
+    if (!has_open_menu()) {
+        // No menu open: Down/Enter/Space open the first menu.
+        if ((ev.key == Key::Down || ev.key == Key::Enter ||
+             ev.key == Key::Space) &&
+            !menus_.empty()) {
+            open_menu(0);
+            return true;
+        }
+        return false;
+    }
+    const Menu& m = menus_[open_menu_];
+    switch (ev.key) {
+        case Key::Down:
+            kb_nav_ = true;
+            if (kb_row_ + 1 < m.items.size()) ++kb_row_;
+            request_invalidate();
+            return true;
+        case Key::Up:
+            kb_nav_ = true;
+            if (kb_row_ > 0) --kb_row_;
+            request_invalidate();
+            return true;
+        case Key::Enter:
+        case Key::Space: {
+            // Activate the highlighted item. Same order as the mouse path
+            // (Popup::on_mouse): close first, then run the action, so an
+            // action that opens a dialog does not see a live menu behind.
+            const size_t row = kb_row_; // 0 when arrow keys never engaged
+            auto action = m.items[row].action;
+            close_menu();
+            if (action) action();
+            return true;
+        }
+        case Key::Escape:
+            close_menu();
+            return true;
+        default:
+            return false;
+    }
+}
+
 void MenuBar::Popup::sync_row_tweens() {
     if (owner_->open_menu_ >= owner_->menus_.size()) return;
     const size_t n = owner_->menus_[owner_->open_menu_].items.size();
@@ -1005,6 +1130,12 @@ void MenuBar::Popup::draw(render::RenderContext& rc, const Theme& theme) {
     for (size_t i = 0; i < m.items.size(); ++i) {
         float y = r.y + row_top_inset_ +
                 static_cast<float>(i) * MenuBar::kItemHeight;
+        // Keyboard highlight (Up/Down while open): solid menu_hover band,
+        // only once arrow keys engaged so mouse-only frames stay identical.
+        if (owner_->kb_nav_ && i == owner_->kb_row_) {
+            rc.solid_rect(r.x + 2.0f, y, r.w - 4.0f, MenuBar::kItemHeight,
+                          theme.menu_hover, theme.radius_tiny);
+        }
         // Row hover: full-row menu_hover rect fading in via the tween (E1).
         if (row_tweens_[i].value > 0.001f) {
             render::Color hover_bg = lerp_color(theme.panel, theme.menu_hover,
