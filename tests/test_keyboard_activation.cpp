@@ -320,6 +320,93 @@ TEST(MenuBarTest, KeyboardOpenNavigateActivateEscape) {
     EXPECT_EQ(bar->highlighted(), 0u);
 }
 
+// ---------------------------------------------------------------------------
+// MenuBar: an empty menu (add_menu("X", {}) is legal) must survive the
+// keyboard commit path. Regression: Enter/Space dereferenced
+// m.items[kb_row_] with kb_row_ == 0 on an empty vector and crashed; the
+// mouse path already guarded (Popup::on_mouse: index >= size -> no action).
+// ---------------------------------------------------------------------------
+
+TEST(MenuBarTest, EmptyMenuEnterAndSpaceCloseSafely) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* bar = root.add_child<MenuBar>();
+    bar->set_bounds(0, 0, 400, MenuBar::kBarHeight);
+    bar->add_menu("Empty", {});
+    root.set_focus(bar);
+    ASSERT_EQ(root.focused_widget(), bar);
+
+    // Down opens the (empty) menu; arrow keys clamp without moving.
+    EXPECT_TRUE(root.dispatch_key(key(Key::Down)));
+    EXPECT_TRUE(bar->has_open_menu());
+    EXPECT_TRUE(root.dispatch_key(key(Key::Down)));
+    EXPECT_TRUE(root.dispatch_key(key(Key::Up)));
+    EXPECT_EQ(bar->highlighted(), 0u);
+
+    // Enter commits: there is no row to activate, but the menu closes and
+    // the key is consumed. Before the fix this sequence crashed.
+    EXPECT_TRUE(root.dispatch_key(key(Key::Enter)));
+    EXPECT_FALSE(bar->has_open_menu());
+
+    // Space re-opens and commits the empty menu just as safely.
+    EXPECT_TRUE(root.dispatch_key(key(Key::Space)));
+    EXPECT_TRUE(bar->has_open_menu());
+    EXPECT_TRUE(root.dispatch_key(key(Key::Space)));
+    EXPECT_FALSE(bar->has_open_menu());
+
+    // Escape still closes a re-opened empty menu.
+    EXPECT_TRUE(root.dispatch_key(key(Key::Down)));
+    EXPECT_TRUE(bar->has_open_menu());
+    EXPECT_TRUE(root.dispatch_key(key(Key::Escape)));
+    EXPECT_FALSE(bar->has_open_menu());
+}
+
+// Switching between an empty and a populated menu (a mouse click on the bar
+// title is the only switch path): Enter on the empty one stays safe, Enter
+// on the populated one still activates its item.
+TEST(MenuBarTest, MixedEmptyAndPopulatedMenusKeyboardCommit) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    int save_hits = 0;
+    auto* bar = root.add_child<MenuBar>();
+    bar->set_bounds(0, 0, 400, MenuBar::kBarHeight);
+    bar->add_menu("Empty", {});
+    bar->add_menu("Edit", {{"Save", [&save_hits] { save_hits++; }}});
+    root.set_focus(bar);
+    ASSERT_EQ(root.focused_widget(), bar);
+
+    // Before the first draw the hit bands fall back to the per-codepoint
+    // estimate (8px/codepoint + 16, content origin 8): "Empty" spans
+    // [8, 64), "Edit" [64, 112).
+    auto click_bar = [&root](float x) {
+        MouseEvent ev;
+        ev.type = MouseEventType::Down;
+        ev.button = MouseButton::Left;
+        ev.pos = {x, 16.0f};
+        return root.dispatch_mouse(ev);
+    };
+
+    // Keyboard opens menu 0 (the empty one); Enter closes it safely.
+    EXPECT_TRUE(root.dispatch_key(key(Key::Down)));
+    EXPECT_TRUE(bar->has_open_menu());
+    EXPECT_TRUE(root.dispatch_key(key(Key::Enter)));
+    EXPECT_FALSE(bar->has_open_menu());
+
+    // Mouse-switch to menu 1 (populated): Enter activates its item.
+    EXPECT_TRUE(click_bar(70.0f));
+    EXPECT_TRUE(bar->has_open_menu());
+    EXPECT_TRUE(root.dispatch_key(key(Key::Enter)));
+    EXPECT_FALSE(bar->has_open_menu());
+    EXPECT_EQ(save_hits, 1);
+
+    // Switch back to the empty menu: Enter is safe again.
+    EXPECT_TRUE(click_bar(20.0f));
+    EXPECT_TRUE(bar->has_open_menu());
+    EXPECT_TRUE(root.dispatch_key(key(Key::Enter)));
+    EXPECT_FALSE(bar->has_open_menu());
+    EXPECT_EQ(save_hits, 1); // untouched
+}
+
 TEST(MenuBarTest, JoinsTabFocusRing) {
     WidgetRoot root;
     root.set_bounds(0, 0, 400, 300);

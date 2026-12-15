@@ -1096,6 +1096,14 @@ bool MenuBar::on_key(const KeyEvent& ev) {
             // (Popup::on_mouse): close first, then run the action, so an
             // action that opens a dialog does not see a live menu behind.
             const size_t row = kb_row_; // 0 when arrow keys never engaged
+            if (row >= m.items.size()) {
+                // Empty menu (add_menu("X", {}) is legal): there is no row
+                // to activate, but the open menu still closes on commit --
+                // same boundary guard as the mouse path (Popup::on_mouse:
+                // index >= m.items.size() -> no activation).
+                close_menu();
+                return true;
+            }
             auto action = m.items[row].action;
             close_menu();
             if (action) action();
