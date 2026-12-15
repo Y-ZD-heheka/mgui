@@ -717,6 +717,11 @@ int main(int argc, char** argv) {
     // Size-probe snapshots: which layer goes stale after a resize.
     std::atomic<float> probe_rs_h{-1.0f}, probe_lp_h{-1.0f}, probe_lv_h{-1.0f},
         probe_page_h{-1.0f}, probe_tabs_h{-1.0f}, probe_results_h{-1.0f};
+    // Wheel-probe snapshots: list center (injection point) and scroll state.
+    std::atomic<float> probe_list_cx{-1.0f}, probe_list_cy{-1.0f},
+        probe_list_scroll{-1.0f}, probe_list_max{-1.0f}, probe_cs_scroll{-1.0f},
+        probe_ps_scroll{-1.0f}, probe_img_cx{-1.0f}, probe_img_cy{-1.0f},
+        probe_cap_cx{-1.0f}, probe_cap_cy{-1.0f};
     // Tree-dump probe: set by the MGUI_DUMPTREE thread once the layout has
     // settled; on_frame walks the widget tree on the UI thread and prints it,
     // so two window sizes can be diffed to see which widgets fail to follow.
@@ -790,6 +795,25 @@ int main(int argc, char** argv) {
         probe_page_h.store(ui.page_results->bounds().h);
         probe_tabs_h.store(ui.tabs->bounds().h);
         probe_results_h.store(ui.results->bounds().h);
+        {
+            const RectF lb = ui.list->absolute_bounds();
+            probe_list_cx.store(lb.center_x());
+            probe_list_cy.store(lb.center_y());
+            probe_list_scroll.store(ui.list->scroll_offset());
+            probe_list_max.store(std::max(
+                0.0f, static_cast<float>(ui.list->item_count()) *
+                          ListView::kDefaultRowHeight - lb.h));
+            probe_cs_scroll.store(ui.controls_scroll->scroll_offset());
+            probe_ps_scroll.store(ui.page_scroll->scroll_offset());
+            const RectF ib = ui.image_panel->absolute_bounds();
+            // 25% across the image panel: blank area left of a centered
+            // image (the uniform-fit image occupies the middle).
+            probe_img_cx.store(ib.x + ib.w * 0.25f);
+            probe_img_cy.store(ib.center_y());
+            const RectF lb2 = ui.list_panel->absolute_bounds();
+            probe_cap_cx.store(lb2.center_x());
+            probe_cap_cy.store(lb2.y + 10.0f);
+        }
         if (probe_handle_x.load(std::memory_order_relaxed) < 0.0f &&
             ui.split_sized) {
             const RectF sb = ui.split->absolute_bounds();
@@ -939,6 +963,49 @@ int main(int argc, char** argv) {
         std::thread([&, tree_delay] {
             std::this_thread::sleep_for(std::chrono::milliseconds(tree_delay));
             dump_tree.store(true, std::memory_order_release);
+        }).detach();
+    }
+
+    // Wheel probe (MGUI_WHEELPROBE=1): inject one Scroll event at the list
+    // center after startup (optionally after MGUI_DEMO_SHRINK) and print the
+    // list scroll state, to tell "wheel dead" from "wheel scrolls nothing".
+    char wheelprobe[16] = {};
+    GetEnvironmentVariableA("MGUI_WHEELPROBE", wheelprobe, sizeof(wheelprobe));
+    if (wheelprobe[0] == '1') {
+        std::thread([&] {
+            // Wait past the MGUI_DEMO_SHRINK resize (1.2 s) so the probe can
+            // compare first-launch vs post-resize wheel behaviour.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            for (int i = 0; i < 200 && probe_list_cx.load() < 0.0f; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            std::printf(
+                "wheel-probe pre: scroll=%.1f max=%.1f center=(%.0f,%.0f) "
+                "cs=%.1f ps=%.1f\n",
+                probe_list_scroll.load(), probe_list_max.load(),
+                probe_list_cx.load(), probe_list_cy.load(),
+                probe_cs_scroll.load(), probe_ps_scroll.load());
+            // One injected Scroll per point; the deltas tell which scroll
+            // surface consumes the wheel at each spot (list vs page vs none).
+            auto inject_at = [&](float x, float y, const char* tag) {
+                InputEvent ev;
+                ev.kind = InputEvent::Kind::Mouse;
+                ev.mouse.type = MouseEventType::Scroll;
+                ev.mouse.button = MouseButton::Left;
+                ev.mouse.pos = Vec2(x, y);
+                ev.mouse.scroll_delta = -1.0f; // down
+                app.debug().inject(ev);
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                std::printf(
+                    "wheel-probe %s @(%.0f,%.0f): list=%.1f cs=%.1f ps=%.1f\n",
+                    tag, x, y, probe_list_scroll.load(),
+                    probe_cs_scroll.load(), probe_ps_scroll.load());
+            };
+            inject_at(probe_list_cx.load(), probe_list_cy.load(), "list-rows");
+            inject_at(probe_img_cx.load(), probe_img_cy.load(),
+                      "image-blank-left");
+            inject_at(probe_cap_cx.load(), probe_cap_cy.load(), "list-caption");
+            app.stop();
         }).detach();
     }
 

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace mgui::widgets {
@@ -20,6 +21,41 @@ bool chain_visible(const Widget* w) {
         if (!p->visible) return false;
     }
     return true;
+}
+
+// Diagnostic event tap, opt-in via the MGUI_DISPATCHLOG environment
+// variable: appends one line per non-Move mouse dispatch (position, wheel
+// delta, hit widget, consumed?) to %TEMP%/mgui_dispatchlog.txt. Used to
+// settle on a user's machine which widget actually consumes a wheel event;
+// off by default, so normal runs pay nothing.
+void log_mouse_dispatch(const MouseEvent& ev, const Widget* root,
+                        const Widget* target, bool consumed) {
+    static const bool on = std::getenv("MGUI_DISPATCHLOG") != nullptr;
+    if (!on || ev.type == MouseEventType::Move) return;
+    const char* temp = std::getenv("TEMP");
+    if (!temp) temp = "C:/Users/15796/AppData/Local/Temp";
+    const std::string path = std::string(temp) + "/mgui_dispatchlog.txt";
+    if (std::FILE* f = std::fopen(path.c_str(), "a")) {
+        std::fprintf(f,
+                     "type=%d pos=%.0f,%.0f delta=%.2f target=%s consumed=%d",
+                     static_cast<int>(ev.type), ev.pos.x, ev.pos.y,
+                     ev.scroll_delta, target ? target->class_name().c_str()
+                                             : "null",
+                     consumed ? 1 : 0);
+        // Root (client) size plus the hit widget's absolute rect: tells
+        // whether a wheel over a list had any scroll range at all.
+        if (root) {
+            const RectF rb = root->bounds();
+            std::fprintf(f, " root=%.0fx%.0f", rb.w, rb.h);
+        }
+        if (target) {
+            const RectF tb = target->absolute_bounds();
+            std::fprintf(f, " tgt=%.0f,%.0f,%.0f,%.0f", tb.x, tb.y, tb.w, tb.h);
+        }
+        std::fputc('\n', f);
+        std::fflush(f);
+        std::fclose(f);
+    }
 }
 
 } // namespace
@@ -309,13 +345,20 @@ bool WidgetRoot::dispatch_mouse(const MouseEvent& ev) {
         capture_ = nullptr;
     }
 
-    if (!target) return false;
+    if (!target) {
+        log_mouse_dispatch(ev, this, nullptr, false);
+        return false;
+    }
 
     // Bubble up until consumed.
     for (Widget* w = target; w; w = w->parent) {
         if (!w->enabled) continue;
-        if (w->on_mouse(ev)) return true;
+        if (w->on_mouse(ev)) {
+            log_mouse_dispatch(ev, this, w, true);
+            return true;
+        }
     }
+    log_mouse_dispatch(ev, this, target, false);
     return false;
 }
 

@@ -3,6 +3,10 @@
 #include <windows.h>
 #include <windowsx.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
 namespace mgui::platform {
 
 namespace {
@@ -266,8 +270,44 @@ LRESULT Window::wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ev.type = MouseEventType::Scroll;
                 ev.scroll_delta =
                     static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / kWheelDelta;
-                ev.pos = {static_cast<float>(GET_X_LPARAM(lp)),
-                          static_cast<float>(GET_Y_LPARAM(lp))};
+                // WM_MOUSEWHEEL's lParam carries SCREEN coordinates (unlike
+                // the other mouse messages, whose lParam is client-space);
+                // MSDN: "relative to the upper-left corner of the screen".
+                // Using them as client coords shifts every wheel hit test by
+                // the client origin — wheels land on the wrong widget.
+                POINT pt{static_cast<LONG>(GET_X_LPARAM(lp)),
+                         static_cast<LONG>(GET_Y_LPARAM(lp))};
+                ScreenToClient(hwnd, &pt);
+                ev.pos = {static_cast<float>(pt.x), static_cast<float>(pt.y)};
+                // Diagnostic tap (MGUI_DISPATCHLOG): ground truth for the
+                // coordinate space — OS cursor, window rect, client origin —
+                // next to the client coords this message carried.
+                static const bool log_on =
+                    std::getenv("MGUI_DISPATCHLOG") != nullptr;
+                if (log_on) {
+                    POINT cp{0, 0};
+                    GetCursorPos(&cp);
+                    RECT wr{0, 0, 0, 0};
+                    GetWindowRect(hwnd, &wr);
+                    POINT org{0, 0};
+                    ClientToScreen(hwnd, &org);
+                    const char* temp = std::getenv("TEMP");
+                    if (!temp) temp = "C:/Users/15796/AppData/Local/Temp";
+                    const std::string path =
+                        std::string(temp) + "/mgui_dispatchlog.txt";
+                    if (std::FILE* f = std::fopen(path.c_str(), "a")) {
+                        std::fprintf(
+                            f,
+                            "WM_MOUSEWHEEL cursor=%ld,%ld win=%ld,%ld,%ld,%ld "
+                            "client_origin=%ld,%ld raw_screen=%d,%d "
+                            "client=%ld,%ld\n",
+                            cp.x, cp.y, wr.left, wr.top, wr.right, wr.bottom,
+                            org.x, org.y, GET_X_LPARAM(lp), GET_Y_LPARAM(lp),
+                            pt.x, pt.y);
+                        std::fflush(f);
+                        std::fclose(f);
+                    }
+                }
                 on_mouse(ev);
             }
             return 0;
