@@ -60,6 +60,7 @@ add_library(mgui
     src/debug/debug_controller.cpp
     src/widgets/widgets.cpp
     src/widgets/components.cpp
+    src/widgets/context_menu.cpp
     src/widgets/layouts.cpp
     src/app/application.cpp
     src/render/image.cpp
