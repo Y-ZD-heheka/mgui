@@ -246,8 +246,11 @@ bool WidgetRoot::dispatch_mouse(const MouseEvent& ev) {
 
     // Standard dropdown behavior: a click outside an open combo/menu closes
     // it. Runs before dispatch so the closing click does not reach widgets
-    // behind either.
-    for_each_descendant([&](Widget& w) {
+    // behind either. Moves are excluded: the gap between a combo and its
+    // popup (or a menu and its dropdown) is not "outside" in the intent
+    // sense, and closing on a stray move makes items unclickable — the
+    // cursor has to cross that gap to reach a row.
+    if (ev.type != MouseEventType::Move) for_each_descendant([&](Widget& w) {
         if (auto* cb = dynamic_cast<ComboBox*>(&w)) {
             bool inside = false;
             for (Widget* t = raw; t; t = t->parent) {

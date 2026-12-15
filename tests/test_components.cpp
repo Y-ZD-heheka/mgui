@@ -201,6 +201,30 @@ TEST(ComboBoxTest, OutsideClickCloses) {
     EXPECT_FALSE(combo->is_open());
 }
 
+TEST(ComboBoxTest, PopupSurvivesMouseMoveAcrossGap) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    const std::vector<std::string> items{"one", "two"};
+    auto* combo = root.add_child<ComboBox>(items);
+    combo->set_bounds(20, 20, 160, 30);
+    draw_all(root);
+    root.dispatch_mouse(mouse(MouseEventType::Down, 100, 35));
+    ASSERT_TRUE(combo->is_open());
+    draw_all(root); // popup bounds exist only after a draw pass
+    // The popup sits below the combo with a few px of gap; crossing that gap
+    // — or being anywhere outside both rects while moving — must not close
+    // it, or the rows can never be clicked: the cursor has to pass through.
+    root.dispatch_mouse(mouse(MouseEventType::Move, 100, 52)); // gap zone
+    EXPECT_TRUE(combo->is_open());
+    root.dispatch_mouse(mouse(MouseEventType::Move, 300, 300)); // far outside
+    EXPECT_TRUE(combo->is_open());
+    root.dispatch_mouse(mouse(MouseEventType::Move, 100, 70)); // over a row
+    EXPECT_TRUE(combo->is_open());
+    // A real click outside still closes it.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 300, 300));
+    EXPECT_FALSE(combo->is_open());
+}
+
 // ---------------------------------------------------------------------------
 // Tabs / MenuBar / Dialog / Separator
 // ---------------------------------------------------------------------------
