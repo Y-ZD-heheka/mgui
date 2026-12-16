@@ -239,10 +239,22 @@ public:
     size_t active() const { return active_; }
     void set_active(size_t i);
 
+    // Tab the keyboard highlight sits on: active() until Left/Right engage
+    // it, then any index in [0, titles-1] (arrows wrap at both ends).
+    // Enter/Space commits this page via set_active. draw() rings the
+    // highlighted tab while the widget itself has focus.
+    size_t highlighted() const { return kb_nav_ ? kb_tab_ : active_; }
+
     static constexpr float kBarHeight = 34.0f;
 
     void draw(render::RenderContext& rc, const Theme& theme) override;
     bool on_mouse(const MouseEvent& ev) override;
+    // Keyboard operation (key-down only, focused && enabled):
+    //   Left/Right move the highlighted tab between pages (wrapping at the
+    //   ends), Enter/Space commit the highlighted page as active (the
+    //   existing set_active/layout_pages path). Unfocused or disabled the
+    //   event is not consumed and keeps bubbling.
+    bool on_key(const KeyEvent& ev) override;
     void on_update(float dt) override;
     bool is_animating() const override;
     void layout_pages();
@@ -253,6 +265,11 @@ private:
     std::vector<std::string> titles_;
     mutable std::vector<float> tab_widths_; // filled during draw
     size_t active_ = 0;
+    // Keyboard-highlight state: kb_tab_ is the highlighted tab, kb_nav_
+    // arms once arrow keys engage it so the highlight starts at the active
+    // tab; set_active keeps kb_tab_ in sync (mouse/programmatic switches).
+    size_t kb_tab_ = 0;
+    bool kb_nav_ = false;
     size_t hovered_tab_ = static_cast<size_t>(-1);
     std::vector<Tween> tab_hover_; // per-tab hover fade
     std::vector<Tween> tab_press_; // per-tab press replay (value 1 -> 0)

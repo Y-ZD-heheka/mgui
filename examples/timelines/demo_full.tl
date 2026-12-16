@@ -71,6 +71,15 @@ capture=combo_after
 check=diff|combo_before|combo_after|min=0.02
 
 # ---- 3. tabs: switch page and switch back ----
+# The tab bar is focusable (click-to-focus, desktop norm): pre-click the
+# already-active Results tab so the baseline carries the same focus state
+# (highlight ring around the active tab) the post-switch frames will have;
+# clicking the active tab switches no page. Then sweep across the bar past
+# all tabs and out to the neutral point before the baseline: a Move outside
+# the bar never bubbles into Tabs, so only a move over the bar itself clears
+# the tab hover left by the pre-click.
+input=click|505,137
+input=move|1200,137
 input=move|1900,60
 t=0.6
 capture=page_results

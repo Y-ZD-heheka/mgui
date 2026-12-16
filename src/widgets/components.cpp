@@ -956,13 +956,20 @@ bool ComboPopup::on_mouse(const MouseEvent& ev) {
 // ---------------------------------------------------------------------------
 
 Tabs::Tabs(std::vector<std::string> titles) : titles_(std::move(titles)) {
+    // Focusable so the tab bar joins the Tab focus ring; on_key then drives
+    // page selection entirely from the keyboard (Left/Right/Enter/Space).
+    focusable = true;
     tab_widths_.resize(titles_.size(), 0.0f);
     tab_hover_.resize(titles_.size());
     tab_press_.resize(titles_.size());
 }
 
 void Tabs::set_active(size_t i) {
-    if (i >= titles_.size() || i == active_) return;
+    if (i >= titles_.size()) return;
+    // Keep the keyboard highlight in sync with the page switch (mouse
+    // click, programmatic set), so a later arrow key starts from here.
+    kb_tab_ = i;
+    if (i == active_) return;
     active_ = i;
     layout_pages();
     request_invalidate();
@@ -993,6 +1000,12 @@ void Tabs::draw(render::RenderContext& rc, const Theme& theme) {
     rc.solid_rect(r.x, r.y, r.w, kBarHeight, theme.panel, theme.radius_small);
 
     float x = r.x + bar_inset_;
+    // Keyboard-focus indicator: the ring marks the highlighted tab's cell
+    // (== the active tab until arrow keys engage the highlight). Only
+    // emitted while the widget itself has focus, so unfocused frames are
+    // byte-identical to before.
+    RectF highlight_rect{};
+    bool have_highlight = false;
     for (size_t i = 0; i < titles_.size(); ++i) {
         float tw = rc.text_width(titles_[i]) + 24.0f;
         tab_widths_[i] = tw;
@@ -1009,6 +1022,11 @@ void Tabs::draw(render::RenderContext& rc, const Theme& theme) {
                 r.y + bar_inset_ + (kBarHeight - 2 * bar_inset_) * 0.5f +
                     theme.font_size * 0.35f,
                 (i == active_) ? theme.button_fg : theme.text);
+        if (focused && i == highlighted()) {
+            highlight_rect = RectF(x, r.y + bar_inset_, tw,
+                                   kBarHeight - 2 * bar_inset_);
+            have_highlight = true;
+        }
         x += tw + bar_inset_;
     }
 
@@ -1017,6 +1035,7 @@ void Tabs::draw(render::RenderContext& rc, const Theme& theme) {
     for (auto& child : children()) {
         if (child->visible) child->draw(rc, theme);
     }
+    if (have_highlight) draw_focus_ring(rc, highlight_rect, theme);
 }
 
 bool Tabs::on_mouse(const MouseEvent& ev) {
@@ -1056,6 +1075,40 @@ bool Tabs::on_mouse(const MouseEvent& ev) {
         x += tw + bar_inset_;
     }
     return false;
+}
+
+bool Tabs::on_key(const KeyEvent& ev) {
+    // Only engaged while focused and enabled; otherwise the event is not
+    // consumed and keeps bubbling (root routes keys to the focused widget,
+    // and Tabs may also sit in the bubble chain of a focused page widget).
+    if (!focused || !enabled || !ev.down) return false;
+    if (titles_.empty()) return false;
+    const size_t n = titles_.size();
+    switch (ev.key) {
+        case Key::Right: {
+            const size_t cur = highlighted();
+            kb_nav_ = true;
+            kb_tab_ = (cur + 1) % n; // wrap at the last tab
+            request_invalidate();
+            return true;
+        }
+        case Key::Left: {
+            const size_t cur = highlighted();
+            kb_nav_ = true;
+            kb_tab_ = (cur + n - 1) % n; // wrap back to the last tab
+            request_invalidate();
+            return true;
+        }
+        case Key::Enter:
+        case Key::Space:
+            // Commit the highlighted page through the existing
+            // set_active/layout_pages path (no-op switch when it is already
+            // the active one, but still consumed).
+            set_active(highlighted());
+            return true;
+        default:
+            return false;
+    }
 }
 
 void Tabs::on_update(float dt) {
