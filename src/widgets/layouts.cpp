@@ -59,6 +59,31 @@ std::vector<float> solve_weighted_tracks(size_t count,
     return size;
 }
 
+// Child-visibility mask cache (the five cached-layout containers):
+// `visible` is a raw public field with no change hook, so a bare
+// child.visible = false/true assignment cannot notify the container.
+// Every layout pass snapshots the mask into the container's last_vis_
+// (vis_mask_capture, called from layout_children) and relayout_if_needed
+// compares the live tree against it (vis_mask_matches) — any flip then
+// invalidates the cached layout exactly like a structural change, with no
+// app-side call needed.
+void vis_mask_capture(const Widget& w, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(w.children().size());
+    for (const auto& child : w.children()) {
+        out.push_back(child->visible ? 1 : 0);
+    }
+}
+
+bool vis_mask_matches(const Widget& w, const std::vector<uint8_t>& cached) {
+    const auto& kids = w.children();
+    if (cached.size() != kids.size()) return false;
+    for (size_t i = 0; i < kids.size(); ++i) {
+        if (cached[i] != (kids[i]->visible ? 1 : 0)) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -113,6 +138,8 @@ void GridLayout::place(Widget* w, size_t row, size_t col, size_t row_span,
 }
 
 void GridLayout::layout_children() {
+    // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
+    vis_mask_capture(*this, last_vis_);
     // Hidden children are excluded from layout entirely (draw and hit test
     // skip them too): visible children pack as if the hidden ones were not
     // there, so no hole is left behind. `order` maps layout slot -> child
@@ -215,6 +242,9 @@ void GridLayout::layout_children() {
 }
 
 void GridLayout::relayout_if_needed() {
+    // A child visibility flip (raw field, no change hook) invalidates the
+    // cached layout exactly like a structural change.
+    if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
     if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
         dirty_ = false;
         layout_children();
@@ -238,6 +268,8 @@ void GridLayout::draw(render::RenderContext& rc, const Theme& theme) {
 // ---------------------------------------------------------------------------
 
 void FlowLayout::layout_children() {
+    // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
+    vis_mask_capture(*this, last_vis_);
     const size_t n = children().size();
     float x = padding_;
     float y = padding_;
@@ -270,6 +302,9 @@ void FlowLayout::layout_children() {
 }
 
 void FlowLayout::relayout_if_needed() {
+    // A child visibility flip (raw field, no change hook) invalidates the
+    // cached layout exactly like a structural change.
+    if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
     if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
         dirty_ = false;
         layout_children();
@@ -302,6 +337,8 @@ void FormLayout::add_row(std::unique_ptr<Widget> label,
 }
 
 void FormLayout::layout_children() {
+    // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
+    vis_mask_capture(*this, last_vis_);
     float label_w = label_w_;
     if (label_w <= 0.0f && atlas_ && atlas_->valid()) {
         // Measure the widest label text through the baked atlas.
@@ -331,6 +368,9 @@ void FormLayout::layout_children() {
 }
 
 void FormLayout::relayout_if_needed() {
+    // A child visibility flip (raw field, no change hook) invalidates the
+    // cached layout exactly like a structural change.
+    if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
     if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
         dirty_ = false;
         layout_children();
@@ -365,6 +405,8 @@ void AnchorLayout::set_anchor(Widget* w, const AnchorSpec& spec) {
 }
 
 void AnchorLayout::layout_children() {
+    // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
+    vis_mask_capture(*this, last_vis_);
     const RectF& b = bounds();
     for (auto& [w, spec] : anchors_) {
         // Hidden children are skipped (draw and hit test skip them too).
@@ -393,6 +435,9 @@ void AnchorLayout::layout_children() {
 }
 
 void AnchorLayout::relayout_if_needed() {
+    // A child visibility flip (raw field, no change hook) invalidates the
+    // cached layout exactly like a structural change.
+    if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
     if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
         dirty_ = false;
         layout_children();
@@ -769,6 +814,8 @@ void DockPanel::set_dock_extent(Widget* w, float px) {
 }
 
 void DockPanel::layout_children() {
+    // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
+    vis_mask_capture(*this, last_vis_);
     const size_t n = children().size();
     if (n == 0) return;
 
@@ -850,6 +897,9 @@ void DockPanel::layout_children() {
 }
 
 void DockPanel::relayout_if_needed() {
+    // A child visibility flip (raw field, no change hook) invalidates the
+    // cached layout exactly like a structural change.
+    if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
     if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
         dirty_ = false;
         layout_children();

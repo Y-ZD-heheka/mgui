@@ -1017,3 +1017,179 @@ TEST(SplitPane, SetSizesAfterLayoutAppliesImmediately) {
     EXPECT_FLOAT_EQ(pane.children()[0]->bounds().w, pane.sizes()[0]);
     EXPECT_FLOAT_EQ(pane.children()[1]->bounds().w, pane.sizes()[1]);
 }
+
+// ---------------------------------------------------------------------------
+// Regression (audit probes P1/P9): `visible` is a raw field with no change
+// hook, so flipping a child's visibility used to leave the cached layout
+// stale until an unrelated bounds/structural change forced a relayout —
+// hidden children left dead holes (GridLayout, probe P1) / dead bands
+// (DockPanel, probe P9). The five cached-layout containers now compare the
+// live child visibility mask on every relayout_if_needed (i.e. every draw)
+// and relayout on any flip. None of these tests call layout_children
+// manually: the draw pass alone must pick the change up.
+// ---------------------------------------------------------------------------
+
+TEST(VisibilityInvalidation, GridLayoutHideMiddleChildClosesGapOnDraw) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* grid = root.add_child<GridLayout>(3, 1);
+    grid->set_bounds(0, 0, 100, 120);
+    grid->set_padding(0);
+    grid->set_spacing(0, 0);
+    auto* a = grid->add_child<Label>("a");
+    auto* b = grid->add_child<Label>("b");
+    auto* c = grid->add_child<Label>("c");
+    draw_all(root); // first pass: three 40px rows -> a(0) b(40) c(80)
+    ASSERT_FLOAT_EQ(a->bounds().y, 0.0f);
+    ASSERT_FLOAT_EQ(b->bounds().y, 40.0f);
+    ASSERT_FLOAT_EQ(c->bounds().y, 80.0f);
+
+    // Raw field flip, no manual layout_children (probe P1 scenario).
+    b->visible = false;
+    draw_all(root);
+
+    // The hidden child must not leave a dead hole: c moves up into its row.
+    EXPECT_FLOAT_EQ(a->bounds().y, 0.0f);
+    EXPECT_FLOAT_EQ(c->bounds().y, 40.0f);
+
+    // Re-showing restores the three-child arrangement on the next draw.
+    b->visible = true;
+    draw_all(root);
+    EXPECT_FLOAT_EQ(a->bounds().y, 0.0f);
+    EXPECT_FLOAT_EQ(b->bounds().y, 40.0f);
+    EXPECT_FLOAT_EQ(c->bounds().y, 80.0f);
+}
+
+TEST(VisibilityInvalidation, DockPanelHideStatusBarExtendsMainOnDraw) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* dock = root.add_child<DockPanel>();
+    dock->set_bounds(0, 0, 400, 300);
+    auto* status = dock->add_child<Label>("status");
+    auto* main = dock->add_child<Label>("main"); // last child -> fills
+    dock->set_dock(status, DockPanel::Dock::Bottom);
+    dock->set_dock_extent(status, 24.0f);
+    draw_all(root);
+    ASSERT_FLOAT_EQ(status->bounds().y, 276.0f);
+    ASSERT_FLOAT_EQ(status->bounds().h, 24.0f);
+    ASSERT_FLOAT_EQ(main->bounds().h, 276.0f);
+
+    // Raw field flip (probe P9 scenario): hiding the 24px strip must let
+    // the fill child eat the released band on the next draw — no dead band.
+    status->visible = false;
+    draw_all(root);
+    EXPECT_FLOAT_EQ(main->bounds().y, 0.0f);
+    EXPECT_FLOAT_EQ(main->bounds().h, 300.0f);
+
+    // Re-showing restores the strip and shrinks main back.
+    status->visible = true;
+    draw_all(root);
+    EXPECT_FLOAT_EQ(status->bounds().y, 276.0f);
+    EXPECT_FLOAT_EQ(main->bounds().h, 276.0f);
+}
+
+TEST(VisibilityInvalidation, FlowLayoutHideChildClosesGapOnDraw) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* flow = root.add_child<FlowLayout>();
+    flow->set_bounds(0, 0, 200, 100);
+    flow->set_padding(0);
+    flow->set_spacing(0);
+    auto* a = flow->add_child<Label>("a");
+    a->set_bounds(0, 0, 60, 20);
+    auto* b = flow->add_child<Label>("b");
+    b->set_bounds(0, 0, 60, 20);
+    auto* c = flow->add_child<Label>("c");
+    c->set_bounds(0, 0, 60, 20);
+    draw_all(root);
+    ASSERT_FLOAT_EQ(a->bounds().x, 0.0f);
+    ASSERT_FLOAT_EQ(b->bounds().x, 60.0f);
+    ASSERT_FLOAT_EQ(c->bounds().x, 120.0f);
+
+    b->visible = false;
+    draw_all(root);
+    // The hidden child consumes no space: c closes the gap left behind.
+    EXPECT_FLOAT_EQ(a->bounds().x, 0.0f);
+    EXPECT_FLOAT_EQ(c->bounds().x, 60.0f);
+
+    b->visible = true;
+    draw_all(root);
+    EXPECT_FLOAT_EQ(b->bounds().x, 60.0f);
+    EXPECT_FLOAT_EQ(c->bounds().x, 120.0f);
+}
+
+TEST(VisibilityInvalidation, FormLayoutHideRowClosesGapOnDraw) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* form = root.add_child<FormLayout>();
+    form->set_bounds(0, 0, 400, 200);
+    form->set_padding(0);
+    form->set_label_width(100);
+    form->add_row(std::make_unique<Label>("Name"),
+                  std::make_unique<TextBox>());
+    form->add_row(std::make_unique<Label>("Email"),
+                  std::make_unique<TextBox>());
+    form->add_row(std::make_unique<Label>("Phone"),
+                  std::make_unique<TextBox>());
+    draw_all(root);
+    auto* mid_label = form->children()[2].get(); // row 1's label
+    auto* last_label = form->children()[4].get(); // row 2's label
+    ASSERT_FLOAT_EQ(mid_label->bounds().y, 42.0f);  // 32 + 10 spacing
+    ASSERT_FLOAT_EQ(last_label->bounds().y, 84.0f); // two rows down
+
+    // Hiding either half of a row drops the whole row: row 2 moves up.
+    mid_label->visible = false;
+    draw_all(root);
+    EXPECT_FLOAT_EQ(last_label->bounds().y, 42.0f);
+
+    mid_label->visible = true;
+    draw_all(root);
+    EXPECT_FLOAT_EQ(mid_label->bounds().y, 42.0f);
+    EXPECT_FLOAT_EQ(last_label->bounds().y, 84.0f);
+}
+
+TEST(VisibilityInvalidation, AnchorLayoutReshowAfterHiddenResizeRelayouts) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* anchors = root.add_child<AnchorLayout>();
+    anchors->set_bounds(0, 0, 200, 100);
+    auto* fill = anchors->add_child<Label>("fill");
+    fill->set_bounds(0, 0, 50, 20);
+    anchors->set_anchor(fill, AnchorSpec{.stretch_x = true});
+    draw_all(root);
+    ASSERT_FLOAT_EQ(fill->bounds().w, 200.0f);
+
+    // Hide, resize while hidden (the skipped child keeps its stale stretch
+    // width), then re-show: the re-show must relayout instead of keeping
+    // the pre-hide width — the bounds check alone cannot catch it because
+    // the resize pass already consumed the bounds change while the child
+    // was hidden.
+    fill->visible = false;
+    draw_all(root);
+    anchors->set_bounds(0, 0, 300, 100);
+    draw_all(root);
+    fill->visible = true;
+    draw_all(root);
+    EXPECT_FLOAT_EQ(fill->bounds().w, 300.0f);
+}
+
+TEST(VisibilityInvalidation, DrawDoesNotRelayoutWhenVisibilityUnchanged) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 300);
+    auto* grid = root.add_child<GridLayout>(1, 2);
+    grid->set_bounds(0, 0, 200, 40);
+    grid->set_padding(0);
+    grid->set_spacing(0, 0);
+    auto* a = grid->add_child<Label>("a");
+    grid->add_child<Label>("b");
+    draw_all(root);
+    ASSERT_FLOAT_EQ(a->bounds().x, 0.0f);
+
+    // App-side manual nudge with visibility and container bounds unchanged:
+    // the cached layout stays valid, so the next draw must NOT relayout and
+    // snap the child back (no extra relayouts when nothing changed).
+    a->set_bounds(7.0f, 0.0f, 100.0f, 40.0f);
+    draw_all(root);
+    EXPECT_FLOAT_EQ(a->bounds().x, 7.0f);
+    EXPECT_FLOAT_EQ(a->bounds().w, 100.0f);
+}

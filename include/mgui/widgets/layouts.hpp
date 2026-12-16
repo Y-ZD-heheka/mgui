@@ -69,6 +69,11 @@ private:
     // container's own bounds did not change since the last pass (same
     // pattern as DockPanel::dirty_).
     bool dirty_ = true;
+    // Child visibility mask cached by the last layout pass (one byte per
+    // child, children() order). `visible` is a raw field with no change
+    // hook, so relayout_if_needed compares the live mask against this one
+    // and relayouts on any flip even when the bounds did not change.
+    std::vector<uint8_t> last_vis_;
 };
 
 // ---------------------------------------------------------------------------
@@ -99,6 +104,8 @@ private:
     std::vector<float> child_ws_;
     float last_w_ = -1.0f, last_h_ = -1.0f;
     bool dirty_ = true;
+    // Child visibility mask cached by the last layout pass (see GridLayout).
+    std::vector<uint8_t> last_vis_;
 };
 
 // ---------------------------------------------------------------------------
@@ -136,6 +143,8 @@ private:
     float padding_ = 8.0f;
     float last_w_ = -1.0f, last_h_ = -1.0f;
     bool dirty_ = true;
+    // Child visibility mask cached by the last layout pass (see GridLayout).
+    std::vector<uint8_t> last_vis_;
 };
 
 // ---------------------------------------------------------------------------
@@ -167,6 +176,8 @@ private:
     std::vector<std::pair<Widget*, AnchorSpec>> anchors_;
     float last_w_ = -1.0f, last_h_ = -1.0f;
     bool dirty_ = true;
+    // Child visibility mask cached by the last layout pass (see GridLayout).
+    std::vector<uint8_t> last_vis_;
 };
 
 // ---------------------------------------------------------------------------
@@ -309,6 +320,8 @@ private:
     // (relayout_if_needed otherwise only watches bounds and would keep a
     // stale layout).
     bool dirty_ = true;
+    // Child visibility mask cached by the last layout pass (see GridLayout).
+    std::vector<uint8_t> last_vis_;
 };
 
 } // namespace mgui::widgets
