@@ -984,7 +984,14 @@ void Stack::draw(render::RenderContext& rc, const Theme& theme) {
     // the same contract the other containers get from their cached
     // last-bounds + dirty flag, without extra per-instance state.
     layout_children();
+    // Clip to the container's own bounds (same contract as Panel,
+    // SplitPane and ScrollView): when children overflow -- more slots
+    // than fit, fixed extents in a short container -- the excess must
+    // not paint over sibling UI.
+    const RectF r = absolute_bounds();
+    rc.push_clip(r.x, r.y, r.w, r.h);
     Widget::draw(rc, theme);
+    rc.pop_clip();
 }
 
 // ---------------------------------------------------------------------------

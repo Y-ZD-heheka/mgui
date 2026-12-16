@@ -223,7 +223,14 @@ void GridLayout::relayout_if_needed() {
 
 void GridLayout::draw(render::RenderContext& rc, const Theme& theme) {
     relayout_if_needed();
+    // Clip to the container's own bounds (same contract as Panel,
+    // SplitPane and ScrollView): children past a full grid fall back to
+    // legacy overflow positions outside the bounds and must not paint
+    // over sibling UI.
+    const RectF r = absolute_bounds();
+    rc.push_clip(r.x, r.y, r.w, r.h);
     Widget::draw(rc, theme);
+    rc.pop_clip();
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +278,13 @@ void FlowLayout::relayout_if_needed() {
 
 void FlowLayout::draw(render::RenderContext& rc, const Theme& theme) {
     relayout_if_needed();
+    // Clip to the container's own bounds (same contract as Panel,
+    // SplitPane and ScrollView): a child wider than the container
+    // overflow horizontally and must not paint over sibling UI.
+    const RectF r = absolute_bounds();
+    rc.push_clip(r.x, r.y, r.w, r.h);
     Widget::draw(rc, theme);
+    rc.pop_clip();
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +339,13 @@ void FormLayout::relayout_if_needed() {
 
 void FormLayout::draw(render::RenderContext& rc, const Theme& theme) {
     relayout_if_needed();
+    // Clip to the container's own bounds (same contract as Panel,
+    // SplitPane and ScrollView): rows past the bottom of a short
+    // container must not paint over sibling UI.
+    const RectF r = absolute_bounds();
+    rc.push_clip(r.x, r.y, r.w, r.h);
     Widget::draw(rc, theme);
+    rc.pop_clip();
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +401,13 @@ void AnchorLayout::relayout_if_needed() {
 
 void AnchorLayout::draw(render::RenderContext& rc, const Theme& theme) {
     relayout_if_needed();
+    // Clip to the container's own bounds (same contract as Panel,
+    // SplitPane and ScrollView): a fixed-size child larger than the
+    // container overflows and must not paint over sibling UI.
+    const RectF r = absolute_bounds();
+    rc.push_clip(r.x, r.y, r.w, r.h);
     Widget::draw(rc, theme);
+    rc.pop_clip();
 }
 
 // ---------------------------------------------------------------------------
@@ -833,7 +858,14 @@ void DockPanel::relayout_if_needed() {
 
 void DockPanel::draw(render::RenderContext& rc, const Theme& theme) {
     relayout_if_needed();
+    // Clip to the container's own bounds (same contract as Panel,
+    // SplitPane and ScrollView): a docked strip whose fixed extent
+    // exceeds the container overflows and must not paint over sibling
+    // UI.
+    const RectF r = absolute_bounds();
+    rc.push_clip(r.x, r.y, r.w, r.h);
     Widget::draw(rc, theme);
+    rc.pop_clip();
 }
 
 } // namespace mgui::widgets
