@@ -356,7 +356,26 @@ bool WidgetRoot::dispatch_mouse(const MouseEvent& ev) {
             for (Widget* t = capture_; t; t = t->parent) {
                 if (t == ov) cap_inside = true;
             }
-            if (ov && !cap_inside) target = raw;
+            if (ov && !cap_inside) {
+                // Unrelated overlay under the release: the overlay must see
+                // the Up (press on a combo, release over its dropdown row),
+                // but the capture widget must see it too. Dropping it there
+                // leaves the capture stuck mid-drag forever -- Slider's
+                // dragging_, SplitPane's dragging_handle_ and Button's
+                // pressing_ never clear, and later button-less moves over
+                // the capture widget drive it (phantom input), the button
+                // keeps its pressed visual. Bubble the Up through the
+                // capture chain first (same enabled-skip rule as the main
+                // path below); the normal path then still delivers the Up
+                // to the overlay. Handlers guard clicks by position, and
+                // the position here is over the overlay, so no stray click
+                // can fire -- only drag state is cleaned up.
+                for (Widget* w = capture_; w; w = w->parent) {
+                    if (!w->enabled) continue;
+                    if (w->on_mouse(ev)) break;
+                }
+                target = raw;
+            }
         }
     } else {
         target = (ev.type == MouseEventType::Move) ? hovered_ : raw;
