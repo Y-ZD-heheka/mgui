@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace mgui;
@@ -341,6 +342,244 @@ TEST(ListViewStyleTest, ThumbUsesThemeThumbColor) {
         }
     }
     EXPECT_TRUE(thumb_found) << "scrollbar thumb quad not found";
+}
+
+// ---------------------------------------------------------------------------
+// Column headers & sorting
+// ---------------------------------------------------------------------------
+
+// Acceptance (1): with headers set, row_bounds shifts down by kHeaderHeight;
+// without headers the row area starts at the widget top (unchanged behavior).
+TEST(ListViewTest, ColumnHeadersShiftRowAreaDown) {
+    ListView with_headers;
+    with_headers.set_bounds(0, 0, 200, 140);
+    with_headers.set_rows({{"a", "1"}, {"b", "2"}});
+    with_headers.set_column_headers({"Name", "Age"});
+    EXPECT_FLOAT_EQ(with_headers.row_bounds(0).y, ListView::kHeaderHeight);
+    EXPECT_FLOAT_EQ(with_headers.row_bounds(1).y,
+                    ListView::kHeaderHeight + ListView::kDefaultRowHeight);
+
+    ListView no_headers;
+    no_headers.set_bounds(0, 0, 200, 140);
+    no_headers.set_rows({{"a", "1"}, {"b", "2"}});
+    // Identical to the pre-header behavior: rows start at the widget top.
+    EXPECT_FLOAT_EQ(no_headers.row_bounds(0).y, 0.0f);
+    EXPECT_FLOAT_EQ(no_headers.row_bounds(1).y, ListView::kDefaultRowHeight);
+    // No headers means no sort state to report.
+    EXPECT_FALSE(no_headers.sort_state().active);
+}
+
+// Acceptance (2): clicking the 2nd column header sorts ascending, the next
+// click toggles to descending, a third returns to ascending (stable sort),
+// with sort_state()/on_sort tracking every step.
+TEST(ListViewTest, HeaderClickSortsCyclingDirection) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 140); // 2 columns of 100px each
+    list->set_rows({{"Charlie", "30"}, {"Alice", "10"}, {"Bob", "20"}});
+    list->set_column_headers({"Name", "Age"});
+
+    std::vector<std::pair<size_t, ListView::SortDirection>> sort_hits;
+    list->on_sort = [&](size_t col, ListView::SortDirection dir) {
+        sort_hits.emplace_back(col, dir);
+    };
+
+    draw_all(root);
+
+    // Click the 2nd column header (x in [100, 200), y in the header band).
+    root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+
+    // Ascending by Age: 10, 20, 30.
+    ASSERT_EQ(list->item_count(), 3u);
+    EXPECT_EQ(list->cell_text(0, 1), "10");
+    EXPECT_EQ(list->cell_text(1, 1), "20");
+    EXPECT_EQ(list->cell_text(2, 1), "30");
+    EXPECT_EQ(list->cell_text(0, 0), "Alice");
+    const ListView::SortState s1 = list->sort_state();
+    EXPECT_TRUE(s1.active);
+    EXPECT_EQ(s1.column, 1u);
+    EXPECT_TRUE(s1.direction == ListView::SortDirection::Ascending);
+
+    // Second click on the same column: descending.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+    EXPECT_EQ(list->cell_text(0, 1), "30");
+    EXPECT_EQ(list->cell_text(1, 1), "20");
+    EXPECT_EQ(list->cell_text(2, 1), "10");
+    const ListView::SortState s2 = list->sort_state();
+    EXPECT_TRUE(s2.active);
+    EXPECT_EQ(s2.column, 1u);
+    EXPECT_TRUE(s2.direction == ListView::SortDirection::Descending);
+
+    // Third click: back to ascending (direction cycles).
+    root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+    EXPECT_EQ(list->cell_text(0, 1), "10");
+    EXPECT_EQ(list->cell_text(1, 1), "20");
+    EXPECT_EQ(list->cell_text(2, 1), "30");
+    const ListView::SortState s3 = list->sort_state();
+    EXPECT_TRUE(s3.active);
+    EXPECT_EQ(s3.column, 1u);
+    EXPECT_TRUE(s3.direction == ListView::SortDirection::Ascending);
+
+    // on_sort fired once per click with the matching state.
+    ASSERT_EQ(sort_hits.size(), 3u);
+    EXPECT_EQ(sort_hits[0].first, 1u);
+    EXPECT_TRUE(sort_hits[0].second == ListView::SortDirection::Ascending);
+    EXPECT_EQ(sort_hits[1].first, 1u);
+    EXPECT_TRUE(sort_hits[1].second == ListView::SortDirection::Descending);
+    EXPECT_EQ(sort_hits[2].first, 1u);
+    EXPECT_TRUE(sort_hits[2].second == ListView::SortDirection::Ascending);
+
+    // Clicking another column restarts at ascending for that column.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 50, 14));
+    EXPECT_EQ(list->cell_text(0, 0), "Alice");
+    EXPECT_EQ(list->cell_text(1, 0), "Bob");
+    EXPECT_EQ(list->cell_text(2, 0), "Charlie");
+    const ListView::SortState s4 = list->sort_state();
+    EXPECT_TRUE(s4.active);
+    EXPECT_EQ(s4.column, 0u);
+    EXPECT_TRUE(s4.direction == ListView::SortDirection::Ascending);
+}
+
+// Acceptance (3): the selection follows the selected data row by identity
+// across a sort (and sorting never fires on_select).
+TEST(ListViewTest, SortKeepsSelectionOnSameDataRow) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 140);
+    list->set_rows({{"B", "2"}, {"C", "3"}, {"A", "1"}});
+    list->set_column_headers({"Name", "Age"});
+
+    int select_hits = 0;
+    list->on_select = [&](size_t) { select_hits++; };
+
+    draw_all(root);
+
+    // Select row 1 ("C") before sorting.
+    list->set_selected(1);
+    ASSERT_EQ(list->cell_text(list->selected(), 0), "C");
+
+    // Sort ascending by Age (column 1): A(1), B(2), C(3) -- "C" moves to
+    // index 2 and must stay selected.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+
+    EXPECT_EQ(list->selected(), 2u);
+    EXPECT_EQ(list->cell_text(list->selected(), 0), "C");
+    // Sorting alone never notifies selection.
+    EXPECT_EQ(select_hits, 0);
+
+    // A descending re-sort keeps following the same row ("C" -> index 0).
+    root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+    EXPECT_EQ(list->selected(), 0u);
+    EXPECT_EQ(list->cell_text(list->selected(), 0), "C");
+    EXPECT_EQ(select_hits, 0);
+}
+
+// Acceptance (4): header clicks never touch row selection/activation --
+// not even a rapid double click on a header (which must not arm the
+// double-click tracker for a following row click).
+TEST(ListViewTest, HeaderClickDoesNotSelectOrActivateRows) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 140);
+    list->set_rows({{"Charlie", "30"}, {"Alice", "10"}, {"Bob", "20"}});
+    list->set_column_headers({"Name", "Age"});
+
+    int select_hits = 0;
+    int activate_hits = 0;
+    list->on_select = [&](size_t) { select_hits++; };
+    list->on_activate = [&](size_t) { activate_hits++; };
+
+    draw_all(root);
+
+    // Two rapid clicks on the header (a "double click" on the header).
+    EXPECT_TRUE(root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14)));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+
+    EXPECT_EQ(list->selected(), ListView::npos);
+    EXPECT_EQ(select_hits, 0);
+    EXPECT_EQ(activate_hits, 0);
+
+    // A single row click right afterwards selects normally and does NOT
+    // activate (the header clicks did not arm the double-click tracker).
+    const float row0_y = ListView::kHeaderHeight + 14.0f;
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, row0_y));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 50, row0_y));
+    EXPECT_EQ(list->selected(), 0u);
+    EXPECT_EQ(select_hits, 1);
+    EXPECT_EQ(activate_hits, 0);
+}
+
+// Acceptance (5): draw-level spot check. With headers set, the header band
+// gets its own surface quad and the row-area quads start below it; the
+// sorted column draws a direction indicator (three theme-colored bars).
+// Without headers none of that appears and row 0 sits at the widget top.
+TEST(ListViewTest, HeaderDrawsSurfaceAndIndicatorAboveRows) {
+    const Theme theme;
+    ListView list;
+    list.set_bounds(0, 0, 200, 140);
+    list.set_rows({{"Charlie", "30"}, {"Alice", "10"}, {"Bob", "20"}});
+    list.set_column_headers({"Name", "Age"});
+    list.set_selected(0);
+
+    auto has_header_bg = [&theme](const render::Frame& f) {
+        for (const auto& q : f.quads) {
+            if (q.texture == render::TextureSlot::Solid &&
+                q.color.r == theme.control_bg.r &&
+                q.color.g == theme.control_bg.g &&
+                q.color.b == theme.control_bg.b &&
+                q.color.a == theme.control_bg.a &&
+                std::abs(q.y) < 0.01f &&
+                std::abs(q.h - ListView::kHeaderHeight) < 0.01f) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    render::Frame f = draw_widget(list, 200, 140);
+    // Header surface quad spans the header band.
+    EXPECT_TRUE(has_header_bg(f)) << "header background quad not emitted";
+    // Row-area quads start below the header: row 0's selection highlight
+    // sits exactly at the header bottom (y == kHeaderHeight).
+    EXPECT_TRUE(has_accent_quad(f, ListView::kHeaderHeight, 28.0f));
+
+    // Sort by column 2 (the widget sits at the origin, so its on_mouse
+    // takes client coordinates directly) and redraw: the sorted column's
+    // header cell shows the direction indicator (3 bars, h == 2,
+    // theme.text_dim, inside the header band only).
+    list.on_mouse(mouse(MouseEventType::Down, 150, 14));
+    render::Frame fs = draw_widget(list, 200, 140);
+    int indicator_bars = 0;
+    for (const auto& q : fs.quads) {
+        if (q.texture == render::TextureSlot::Solid && q.h == 2.0f &&
+            q.color.r == theme.text_dim.r && q.color.g == theme.text_dim.g &&
+            q.color.b == theme.text_dim.b && q.y >= 0.0f &&
+            q.y + q.h <= ListView::kHeaderHeight + 0.01f) {
+            indicator_bars++;
+        }
+    }
+    EXPECT_GE(indicator_bars, 3) << "sort direction indicator not drawn";
+
+    // Without headers: no header-band surface quad, and row 0's highlight
+    // sits at the widget top (pre-header behavior).
+    ListView plain;
+    plain.set_bounds(0, 0, 200, 140);
+    plain.set_rows({{"a", "1"}});
+    plain.set_selected(0);
+    render::Frame f2 = draw_widget(plain, 200, 140);
+    EXPECT_FALSE(has_header_bg(f2));
+    EXPECT_TRUE(has_accent_quad(f2, 0.0f, 28.0f));
 }
 
 // Virtualization guard: per-frame work must depend on the visible window,

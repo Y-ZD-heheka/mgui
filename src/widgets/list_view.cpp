@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <utility>
 
 namespace mgui::widgets {
@@ -31,13 +32,27 @@ void ListView::set_rows(std::vector<std::vector<std::string>> rows) {
     ncols_ = 0;
     for (const auto& row : rows_) ncols_ = std::max(ncols_, row.size());
     if (selected_ >= rows_.size()) selected_ = npos;
+    // Replacing the data invalidates any previous column sort: the new rows
+    // are unsorted until the next header click.
+    sort_state_ = SortState{};
     scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
+    request_invalidate();
+}
+
+void ListView::set_column_headers(std::vector<std::string> headers) {
+    headers_ = std::move(headers);
+    if (headers_.empty()) sort_state_ = SortState{}; // no headers: no sorting
     request_invalidate();
 }
 
 const std::string& ListView::item_text(size_t i) const {
     if (i >= rows_.size() || rows_[i].empty()) return empty_text();
     return rows_[i][0];
+}
+
+const std::string& ListView::cell_text(size_t i, size_t c) const {
+    if (i >= rows_.size() || c >= rows_[i].size()) return empty_text();
+    return rows_[i][c];
 }
 
 // ---------------------------------------------------------------------------
@@ -58,12 +73,41 @@ void ListView::set_selected(size_t i, bool notify) {
 }
 
 // ---------------------------------------------------------------------------
-// Scrolling
+// Scrolling / geometry
 // ---------------------------------------------------------------------------
+
+float ListView::row_view_height() const {
+    const float hh = headers_.empty() ? 0.0f : kHeaderHeight;
+    return std::max(0.0f, bounds().h - hh);
+}
+
+float ListView::row_area_top(const RectF& r) const {
+    return r.y + (headers_.empty() ? 0.0f : kHeaderHeight);
+}
+
+std::vector<float> ListView::compute_column_widths(float widget_w) const {
+    std::vector<float> col_w(ncols_, 0.0f);
+    if (ncols_ > 0) {
+        if (column_widths_.empty()) {
+            std::fill(col_w.begin(), col_w.end(),
+                      widget_w / static_cast<float>(ncols_));
+        } else {
+            float used = 0.0f;
+            for (size_t c = 0; c < ncols_; ++c) {
+                col_w[c] = c < column_widths_.size() ? column_widths_[c] : 0.0f;
+                used += col_w[c];
+            }
+            if (used < widget_w) {
+                col_w[ncols_ - 1] += widget_w - used;
+            }
+        }
+    }
+    return col_w;
+}
 
 float ListView::max_scroll() const {
     const float content = rows_.size() * row_height_;
-    return std::max(0.0f, content - bounds().h);
+    return std::max(0.0f, content - row_view_height());
 }
 
 void ListView::set_scroll(float v) {
@@ -74,18 +118,19 @@ void ListView::set_scroll(float v) {
 }
 
 void ListView::scroll_to(size_t item) {
-    if (item >= rows_.size() || bounds().h <= 0.0f) return;
+    const float view_h = row_view_height();
+    if (item >= rows_.size() || view_h <= 0.0f) return;
     const float top = static_cast<float>(item) * row_height_;
     if (top < scroll_) {
         set_scroll(top);
-    } else if (top + row_height_ > scroll_ + bounds().h) {
-        set_scroll(top + row_height_ - bounds().h);
+    } else if (top + row_height_ > scroll_ + view_h) {
+        set_scroll(top + row_height_ - view_h);
     }
 }
 
 size_t ListView::row_at(float y_abs) const {
     const RectF r = absolute_bounds();
-    const float rel = y_abs - (r.y - scroll_);
+    const float rel = y_abs - (row_area_top(r) - scroll_);
     if (rel < 0.0f) return npos;
     const size_t i = static_cast<size_t>(rel / row_height_);
     return i < rows_.size() ? i : npos;
@@ -93,19 +138,75 @@ size_t ListView::row_at(float y_abs) const {
 
 RectF ListView::row_bounds(size_t i) const {
     const RectF r = absolute_bounds();
-    return RectF(r.x, r.y + static_cast<float>(i) * row_height_ - scroll_, r.w,
-                 row_height_);
+    return RectF(r.x,
+                 row_area_top(r) + static_cast<float>(i) * row_height_ - scroll_,
+                 r.w, row_height_);
 }
 
 RectF ListView::v_thumb_rect() const {
     const RectF r = absolute_bounds();
     const float ms = max_scroll();
     if (ms <= 0.0f || rows_.empty()) return {};
-    const float ratio = r.h / (rows_.size() * row_height_);
-    const float thumb_h = std::max(30.0f, r.h * ratio);
-    const float travel = std::max(0.0f, r.h - thumb_h);
-    const float thumb_y = r.y + (scroll_ / ms) * travel;
+    const float view_h = row_view_height();
+    const float ratio = view_h / (rows_.size() * row_height_);
+    const float thumb_h = std::max(30.0f, view_h * ratio);
+    const float travel = std::max(0.0f, view_h - thumb_h);
+    const float thumb_y = row_area_top(r) + (scroll_ / ms) * travel;
     return RectF(r.right() - 8.0f, thumb_y, 4.0f, thumb_h);
+}
+
+// ---------------------------------------------------------------------------
+// Sorting
+// ---------------------------------------------------------------------------
+
+void ListView::sort_by(size_t col) {
+    // Same column clicked again toggles the direction; a different column
+    // (or the first click) starts ascending.
+    SortDirection dir;
+    if (!sort_state_.active || sort_state_.column != col) {
+        dir = SortDirection::Ascending;
+    } else {
+        dir = (sort_state_.direction == SortDirection::Ascending)
+                  ? SortDirection::Descending
+                  : SortDirection::Ascending;
+    }
+    sort_state_ = SortState{col, dir, true};
+
+    const size_t n = rows_.size();
+    if (n > 1) {
+        // Stable sort over an index permutation: equal keys keep their
+        // relative order, and the permutation doubles as the selection
+        // identity map (selected_ follows the same data row).
+        std::vector<size_t> order(n);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const std::string& ta =
+                col < rows_[a].size() ? rows_[a][col] : empty_text();
+            const std::string& tb =
+                col < rows_[b].size() ? rows_[b][col] : empty_text();
+            return dir == SortDirection::Descending ? tb < ta : ta < tb;
+        });
+
+        const size_t sel_old = selected_;
+        std::vector<std::vector<std::string>> sorted(n);
+        for (size_t i = 0; i < n; ++i) sorted[i] = std::move(rows_[order[i]]);
+        rows_ = std::move(sorted);
+
+        if (sel_old != npos) {
+            for (size_t i = 0; i < n; ++i) {
+                if (order[i] == sel_old) {
+                    selected_ = i;
+                    break;
+                }
+            }
+        }
+    }
+    // Hover and double-click tracking hold row indices; they are stale
+    // after a reorder.
+    hover_row_ = npos;
+    last_click_row_ = npos;
+    request_invalidate();
+    if (on_sort) on_sort(col, dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +217,50 @@ void ListView::sync_row_tweens() {
     if (row_tweens_.size() != rows_.size()) row_tweens_.resize(rows_.size());
 }
 
+void ListView::draw_sort_indicator(render::RenderContext& rc, float right_x,
+                                   float center_y, SortDirection dir,
+                                   render::Color color) {
+    // Three shrinking bars (same idiom as the ComboBox dropdown arrow in
+    // components.cpp; the baked atlas covers ASCII only, so no glyph):
+    // ascending points up, descending points down.
+    const float ax = right_x - 14.0f;
+    if (dir == SortDirection::Ascending) {
+        rc.solid_rect(ax, center_y + 1.0f, 10.0f, 2.0f, color);
+        rc.solid_rect(ax + 2.0f, center_y - 1.0f, 6.0f, 2.0f, color);
+        rc.solid_rect(ax + 4.0f, center_y - 3.0f, 2.0f, 2.0f, color);
+    } else {
+        rc.solid_rect(ax, center_y - 3.0f, 10.0f, 2.0f, color);
+        rc.solid_rect(ax + 2.0f, center_y - 1.0f, 6.0f, 2.0f, color);
+        rc.solid_rect(ax + 4.0f, center_y + 1.0f, 2.0f, 2.0f, color);
+    }
+}
+
+void ListView::draw_header(render::RenderContext& rc, const Theme& theme,
+                           const RectF& r,
+                           const std::vector<float>& col_w) const {
+    if (headers_.empty()) return;
+    const RectF hr(r.x, r.y, r.w, kHeaderHeight);
+    // Header surface: control background, rounded like the widget body so
+    // the top corners match (the lower corners blend into the identically
+    // colored body).
+    rc.solid_rect(hr.x, hr.y, hr.w, hr.h, theme.control_bg, theme.radius_small);
+
+    const size_t ncells = std::min(headers_.size(), col_w.size());
+    const render::Color fg = enabled ? theme.text : theme.text_dim;
+    float cx = hr.x;
+    for (size_t c = 0; c < ncells; ++c) {
+        rc.push_clip(cx, hr.y, col_w[c], hr.h);
+        const float baseline = hr.y + hr.h * 0.5f + theme.font_size * 0.35f;
+        rc.text(headers_[c], cx + 10.0f, baseline, fg);
+        if (sort_state_.active && sort_state_.column == c) {
+            draw_sort_indicator(rc, cx + col_w[c] - 4.0f, hr.center_y(),
+                                sort_state_.direction, theme.text_dim);
+        }
+        rc.pop_clip();
+        cx += col_w[c];
+    }
+}
+
 void ListView::draw(render::RenderContext& rc, const Theme& theme) {
     const RectF r = absolute_bounds();
     sync_row_tweens();
@@ -124,39 +269,33 @@ void ListView::draw(render::RenderContext& rc, const Theme& theme) {
     rc.solid_rect(r.x, r.y, r.w, r.h, theme.control_bg, theme.radius_small);
     Widget::draw_outline(rc, r, theme.panel_border, theme.border_width);
 
-    if (!rows_.empty() && r.h > 0.0f && row_height_ > 0.0f) {
-        // Column layout: explicit widths when set, even split otherwise;
-        // the last column absorbs any leftover width. ncols_ is cached at
-        // set_rows time so this stays O(visible rows) per frame.
-        const size_t ncols = ncols_;
-        std::vector<float> col_w(ncols, 0.0f);
-        if (ncols > 0) {
-            if (column_widths_.empty()) {
-                std::fill(col_w.begin(), col_w.end(), r.w / static_cast<float>(ncols));
-            } else {
-                float used = 0.0f;
-                for (size_t c = 0; c < ncols; ++c) {
-                    col_w[c] = c < column_widths_.size() ? column_widths_[c] : 0.0f;
-                    used += col_w[c];
-                }
-                if (used < r.w) {
-                    col_w[ncols - 1] += r.w - used;
-                }
-            }
-        }
+    // Column layout: explicit widths when set, even split otherwise; the
+    // last column absorbs any leftover width. ncols_ is cached at set_rows
+    // time so this stays O(visible rows) per frame. Shared by the header
+    // row and the row cells.
+    const std::vector<float> col_w = compute_column_widths(r.w);
 
-        // Rows are clipped to the widget bounds (same pattern as
-        // ScrollView::draw); rows outside the scroll window are skipped.
-        rc.push_clip(r.x, r.y, r.w, r.h);
+    // Header row on top (also with empty rows: an empty sortable table
+    // still shows its columns). Without headers this is a no-op and the
+    // row area starts at the widget top, exactly as before.
+    draw_header(rc, theme, r, col_w);
+
+    if (!rows_.empty() && r.h > 0.0f && row_height_ > 0.0f) {
+        // Rows are clipped to the row area below the header (same pattern
+        // as ScrollView::draw); rows outside the scroll window are skipped.
+        const float top = row_area_top(r);
+        const float view_h = r.h - (top - r.y);
+        rc.push_clip(r.x, top, r.w, view_h);
         const size_t n = rows_.size();
         const size_t first =
             std::min(n - 1, static_cast<size_t>(std::floor(scroll_ / row_height_)));
         const size_t last = std::min(
-            n - 1, static_cast<size_t>(std::floor((scroll_ + r.h) / row_height_)) + 1);
+            n - 1,
+            static_cast<size_t>(std::floor((scroll_ + view_h) / row_height_)) + 1);
         const render::Color fg = enabled ? theme.text : theme.text_dim;
         for (size_t i = first; i <= last; ++i) {
-            const float y = r.y + static_cast<float>(i) * row_height_ - scroll_;
-            if (y + row_height_ <= r.y || y >= r.y + r.h) continue;
+            const float y = top + static_cast<float>(i) * row_height_ - scroll_;
+            if (y + row_height_ <= top || y >= top + view_h) continue;
 
             // Row hover: full-row rect fading in via the per-row tween (E1);
             // the selection highlight (accent) is drawn over it.
@@ -173,7 +312,7 @@ void ListView::draw(render::RenderContext& rc, const Theme& theme) {
             }
 
             float cx = r.x;
-            for (size_t c = 0; c < ncols && c < rows_[i].size(); ++c) {
+            for (size_t c = 0; c < col_w.size() && c < rows_[i].size(); ++c) {
                 rc.push_clip(cx, y, col_w[c], row_height_);
                 const float baseline =
                     y + row_height_ * 0.5f + theme.font_size * 0.35f;
@@ -256,6 +395,22 @@ bool ListView::on_mouse(const MouseEvent& ev) {
         case MouseEventType::Down: {
             if (ev.button != MouseButton::Left || !r.contains(ev.pos)) return false;
 
+            // Header click: sort by the clicked column. Consumed here so it
+            // never reaches row selection/activation (the thumb lives below
+            // the header row and cannot overlap it either).
+            if (!headers_.empty() && ev.pos.y < r.y + kHeaderHeight) {
+                const std::vector<float> col_w = compute_column_widths(r.w);
+                float cx = r.x;
+                for (size_t c = 0; c < col_w.size(); ++c) {
+                    if (ev.pos.x < cx + col_w[c]) {
+                        if (c < headers_.size()) sort_by(c);
+                        break;
+                    }
+                    cx += col_w[c];
+                }
+                return true;
+            }
+
             // Thumb grab (hit area padded 2px around the drawn thumb).
             const RectF thumb = v_thumb_rect();
             if (thumb.w > 0.0f &&
@@ -306,7 +461,7 @@ bool ListView::on_mouse(const MouseEvent& ev) {
                 return false;
             }
             const RectF thumb = v_thumb_rect();
-            const float travel = std::max(0.0f, r.h - thumb.h);
+            const float travel = std::max(0.0f, row_view_height() - thumb.h);
             const float ms = max_scroll();
             if (travel > 0.0f && ms > 0.0f) {
                 const float delta =
@@ -341,7 +496,7 @@ bool ListView::on_key(const KeyEvent& ev) {
 
     const size_t n = rows_.size();
     const size_t per_page =
-        std::max<size_t>(1, static_cast<size_t>(bounds().h / row_height_));
+        std::max<size_t>(1, static_cast<size_t>(row_view_height() / row_height_));
 
     switch (ev.key) {
         case Key::Down:
