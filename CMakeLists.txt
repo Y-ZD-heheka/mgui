@@ -59,6 +59,7 @@ add_library(mgui
     src/debug/png_writer.cpp
     src/debug/debug_controller.cpp
     src/widgets/widgets.cpp
+    src/widgets/spin_box.cpp
     src/widgets/components.cpp
     src/widgets/context_menu.cpp
     src/widgets/layouts.cpp
