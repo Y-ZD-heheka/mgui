@@ -787,3 +787,136 @@ TEST(ListViewTest, FrameCostIndependentOfTotalRows) {
     EXPECT_EQ(fa.quads.size(), fb.quads.size());
     EXPECT_GT(fa.quads.size(), 0u);
 }
+
+// ---------------------------------------------------------------------------
+// Scroll-offset re-clamping when the row viewport changes
+//
+// Regression guard: scroll_ used to be re-clamped only inside set_scroll
+// (wheel/key/thumb paths) and set_rows. Growing row_view_height() -- e.g.
+// set_column_headers({}) frees the kHeaderHeight band, or set_bounds makes
+// the widget taller -- shrinks max_scroll() while scroll_ can stay above it,
+// leaving a bottom-underflow: the rows get an empty band at the bottom and
+// v_thumb_rect() computes a thumb_y past the widget bottom (the thumb is
+// drawn after the row clip is popped, with no clip of its own, so it would
+// overlap siblings). The fix re-clamps in set_column_headers and every
+// on_update (ScrollView pattern, widgets.cpp ScrollView::on_update).
+// ---------------------------------------------------------------------------
+
+// Acceptance (1) + long-list variant: a list scrolled to the very bottom,
+// then set_column_headers({}) (viewport grows by kHeaderHeight -> max_scroll
+// shrinks) must be re-clamped by on_update.
+TEST(ListViewTest, ClearHeadersReclampsScrollAtBottom) {
+    // Small case: new max_scroll collapses to exactly 0.
+    ListView small;
+    small.set_bounds(0, 0, 200, 140);
+    small.set_rows({{"a"}, {"b"}, {"c"}, {"d"}, {"e"}}); // 5 rows x 28px
+    small.set_column_headers({"Name"});
+    small.scroll_to(4);
+    // With headers: view = 140 - 28 = 112, max_scroll = 140 - 112 = 28.
+    ASSERT_NEAR(small.scroll_offset(), 28.0f, 0.001f);
+
+    small.set_column_headers({});
+    small.on_update(1.0f / 60.0f);
+    // Viewport is now the full 140px: all rows fit, max_scroll == 0, and the
+    // stale bottom offset must be clamped away (== 0).
+    EXPECT_NEAR(small.scroll_offset(), 0.0f, 0.001f);
+    // No bottom empty band: the last row's bottom is flush with the widget
+    // bottom (pre-fix, scroll stayed at 28 and the last row ended 28px high,
+    // leaving an empty strip).
+    const RectF small_last = small.row_bounds(4);
+    EXPECT_NEAR(small_last.y, 4.0f * 28.0f, 0.001f);
+    EXPECT_NEAR(small_last.bottom(), 140.0f, 0.001f);
+
+    // Long-list case: clamped onto the new (non-zero) max_scroll, and the
+    // last row lands inside the (now taller) visible area.
+    ListView list;
+    list.set_bounds(0, 0, 200, 140);
+    std::vector<std::string> items;
+    for (int i = 0; i < 200; ++i) items.push_back("row" + std::to_string(i));
+    list.set_items(std::move(items));
+    list.set_column_headers({"Name"});
+    const float ms_with_headers = 200 * 28.0f - (140.0f - 28.0f); // 5488
+    list.scroll_to(199);
+    ASSERT_NEAR(list.scroll_offset(), ms_with_headers, 0.001f);
+
+    list.set_column_headers({});
+    list.on_update(1.0f / 60.0f);
+    const float ms_no_headers = 200 * 28.0f - 140.0f; // 5460
+    EXPECT_LE(list.scroll_offset(), ms_no_headers + 0.001f);
+    EXPECT_NEAR(list.scroll_offset(), ms_no_headers, 0.001f);
+    const RectF last_row = list.row_bounds(199);
+    EXPECT_GE(last_row.y, 0.0f);
+    EXPECT_LE(last_row.bottom(), 140.0f);
+    EXPECT_NEAR(last_row.bottom(), 140.0f, 0.001f);
+}
+
+// Acceptance (2): growing the widget via set_bounds (viewport taller ->
+// max_scroll smaller) is re-clamped by on_update; a normal in-range scroll
+// is left untouched by the same call (no spurious clamping).
+TEST(ListViewTest, GrowViewportReclampsScrollOnUpdate) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 140);
+    std::vector<std::string> items;
+    for (int i = 0; i < 200; ++i) items.push_back("row" + std::to_string(i));
+    list->set_items(std::move(items));
+
+    const float ms_140 = 200 * 28.0f - 140.0f; // 5460
+    list->scroll_to(199);
+    ASSERT_NEAR(list->scroll_offset(), ms_140, 0.001f);
+
+    // Taller widget: viewport 180 -> max_scroll 5420. set_bounds is a plain
+    // setter, so scroll_ is still the stale 5460 before the next update.
+    list->set_bounds(0, 0, 200, 180);
+    ASSERT_GT(list->scroll_offset(), 200 * 28.0f - 180.0f);
+    list->on_update(1.0f / 60.0f);
+    EXPECT_NEAR(list->scroll_offset(), 200 * 28.0f - 180.0f, 0.001f);
+    // The last row is now flush with the taller widget bottom.
+    EXPECT_NEAR(list->row_bounds(199).bottom(), 180.0f, 0.001f);
+
+    // In-range offset survives on_update unchanged (guard against the
+    // re-clamp disturbing normal scrolling).
+    list->scroll_to(50);
+    const float in_range = list->scroll_offset();
+    ASSERT_LT(in_range, 200 * 28.0f - 180.0f);
+    list->on_update(1.0f / 60.0f);
+    EXPECT_FLOAT_EQ(list->scroll_offset(), in_range);
+}
+
+// Acceptance (3): after the re-clamp the vertical thumb geometry stays
+// inside the widget. v_thumb_rect() is private, so the thumb is located in
+// the drawn frame as the 4px-wide solid quad (same identification as
+// ThumbUsesThemeThumbColor) -- pre-fix its bottom extended past the widget
+// bottom (scroll_/max_scroll > 1 pushed thumb_y beyond the travel end).
+TEST(ListViewTest, ThumbStaysInsideWidgetAfterReclamp) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 140);
+    std::vector<std::string> items;
+    for (int i = 0; i < 200; ++i) items.push_back("row" + std::to_string(i));
+    list->set_items(std::move(items));
+    list->set_column_headers({"Name"});
+    list->scroll_to(199); // bottom with headers: 5488
+
+    // Clear headers: max_scroll drops to 5460 while scroll_ sits at 5488
+    // until the update re-clamps it.
+    list->set_column_headers({});
+    list->on_update(1.0f / 60.0f);
+    ASSERT_NEAR(list->scroll_offset(), 200 * 28.0f - 140.0f, 0.001f);
+
+    render::Frame f = draw_frame(root, 400, 400);
+    int thumb_quads = 0;
+    for (const auto& q : f.quads) {
+        if (q.w != 4.0f || q.texture != render::TextureSlot::Solid) continue;
+        thumb_quads++;
+        // Widget sits at the origin with height 140: the thumb must not
+        // extend past its bottom edge.
+        EXPECT_LE(q.y, 140.0f + 0.01f) << "thumb top below widget bottom";
+        EXPECT_LE(q.y + q.h, 140.0f + 0.01f)
+            << "thumb extends past the widget bottom";
+        EXPECT_GE(q.y, -0.01f);
+    }
+    EXPECT_GT(thumb_quads, 0) << "scrollbar thumb quad not found";
+}

@@ -66,6 +66,14 @@ void ListView::set_column_headers(std::vector<std::string> headers) {
     // rows) for the header row drawing and the header click geometry.
     ncols_ = headers_.size();
     for (const auto& row : rows_) ncols_ = std::max(ncols_, row.size());
+    // Changing the header set changes row_view_height() (the header band is
+    // kHeaderHeight tall when present), so max_scroll() moves with it.
+    // Clearing the headers grows the row viewport by kHeaderHeight and
+    // shrinks max_scroll: a scroll_ that sat at the old bottom is now out of
+    // range (draw would paint the thumb past the widget bottom, since it is
+    // drawn after the row clip pop with no clip of its own). Re-clamp at the
+    // point of change instead of waiting for the next wheel/key scroll.
+    scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
     request_invalidate();
 }
 
@@ -413,6 +421,16 @@ void ListView::draw(render::RenderContext& rc, const Theme& theme) {
 
 void ListView::on_update(float dt) {
     sync_row_tweens();
+
+    // Re-clamp the scroll offset against the current viewport (same pattern
+    // as ScrollView::on_update in widgets.cpp). set_bounds is a plain
+    // setter, so growing the widget shrinks max_scroll() while scroll_ can
+    // sit above it until the next wheel/key scroll; feeding the current
+    // offset back through set_scroll clamps it to [0, max_scroll] (and
+    // invalidates when the value actually changed), keeping scroll_offset(),
+    // the drawn rows and the thumb consistent every frame.
+    set_scroll(scroll_);
+
     const float ms = root_motion_scale();
 
     // The mouse may leave without sending another Move (e.g. onto an
