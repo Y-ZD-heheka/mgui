@@ -385,6 +385,17 @@ bool TextBox::on_key(const KeyEvent& ev) {
         paste();
         return true;
     }
+    if (ctrl && ev.key == Key::X) {
+        // Cut: with a selection, write it to the clipboard (same CF_UNICODETEXT
+        // path copy_selection uses) then delete it -- replace_selection("")
+        // leaves the caret at the deletion point with no selection. Without a
+        // selection this is a no-op: no clipboard write, no text change.
+        if (has_selection()) {
+            clipboard_set_text(selected_text());
+            replace_selection("");
+        }
+        return true;
+    }
 
     switch (ev.key) {
         case Key::Left:
