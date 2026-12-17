@@ -226,8 +226,10 @@ public:
 
     // Horizontal scrolling (appended): content wider than the bounds gets a
     // bottom scrollbar; set_scroll_x clamps to [0, content_width - bounds.w]
-    // and shifts children so hit tests stay correct. MouseEvent carries no
-    // modifier keys, so horizontal scrolling is drag/API only (no Shift+wheel).
+    // and shifts children so hit tests stay correct. Shift+wheel scrolls
+    // horizontally too (consumed in on_mouse when the content is wider than
+    // the viewport); a horizontal wheel message (WM_MOUSEHWHEEL) is not yet
+    // wired, so Shift+wheel is the wheel-driven path.
     void set_content_width(float w) { content_width_ = w; }
     float scroll_x() const { return scroll_x_; }
     void set_scroll_x(float x);

@@ -1214,6 +1214,21 @@ bool ScrollView::on_mouse(const MouseEvent& ev) {
             return false;
         }
         case MouseEventType::Scroll: {
+            // Shift+wheel: horizontal scrolling, mirroring the vertical
+            // semantics (scroll_delta > 0 = toward the start = left/up,
+            // < 0 = right/down). set_scroll_x clamps to
+            // [0, content_width - bounds.w] and shifts the children.
+            if (ev.mods & ModShift) {
+                const float max_x = std::max(0.0f, content_width_ - r.w);
+                if (max_x <= 0.0f) {
+                    // Nothing to scroll horizontally: not consumed, and
+                    // the vertical wheel path is deliberately skipped so a
+                    // plain vertical list has no side effects here.
+                    return false;
+                }
+                set_scroll_x(scroll_x_ - ev.scroll_delta * 40.0f);
+                return true;
+            }
             const float max_scroll = std::max(0.0f, content_height_ - r.h);
             if (max_scroll <= 0.0f) {
                 // Content fits the viewport: nothing to scroll, but clear

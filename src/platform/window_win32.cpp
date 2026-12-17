@@ -289,6 +289,12 @@ LRESULT Window::wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                          static_cast<LONG>(GET_Y_LPARAM(lp))};
                 ScreenToClient(hwnd, &pt);
                 ev.pos = {static_cast<float>(pt.x), static_cast<float>(pt.y)};
+                // Modifier keys held during the wheel scroll (Shift+wheel
+                // horizontal scrolling); same idiom as the Down/Move paths.
+                ev.mods = 0;
+                if (GetKeyState(VK_CONTROL) & 0x8000) ev.mods |= ModCtrl;
+                if (GetKeyState(VK_SHIFT) & 0x8000) ev.mods |= ModShift;
+                if (GetKeyState(VK_MENU) & 0x8000) ev.mods |= ModAlt;
                 // Diagnostic tap (MGUI_DISPATCHLOG): ground truth for the
                 // coordinate space — OS cursor, window rect, client origin —
                 // next to the client coords this message carried.
