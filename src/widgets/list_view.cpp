@@ -31,7 +31,12 @@ void ListView::set_items(std::vector<std::string> items) {
 
 void ListView::set_rows(std::vector<std::vector<std::string>> rows) {
     rows_ = std::move(rows);
-    ncols_ = 0;
+    // Column count: the widest row, but never fewer than the header count.
+    // An empty table with headers still lays out one column per title so
+    // draw() honours its contract ("an empty sortable table still shows its
+    // columns") and header clicks keep a real hit geometry (compute_column_
+    // widths would otherwise come back empty and swallow the click).
+    ncols_ = headers_.size();
     for (const auto& row : rows_) ncols_ = std::max(ncols_, row.size());
     if (selected_ >= rows_.size()) selected_ = npos;
     // Multi-selection follows the same rule: out-of-range entries drop out;
@@ -56,6 +61,11 @@ void ListView::set_rows(std::vector<std::vector<std::string>> rows) {
 void ListView::set_column_headers(std::vector<std::string> headers) {
     headers_ = std::move(headers);
     if (headers_.empty()) sort_state_ = SortState{}; // no headers: no sorting
+    // Keep the cached column count in sync with the new header count: the
+    // headers alone must still produce one column per title (even with zero
+    // rows) for the header row drawing and the header click geometry.
+    ncols_ = headers_.size();
+    for (const auto& row : rows_) ncols_ = std::max(ncols_, row.size());
     request_invalidate();
 }
 
@@ -322,9 +332,10 @@ void ListView::draw(render::RenderContext& rc, const Theme& theme) {
     Widget::draw_outline(rc, r, theme.panel_border, theme.border_width);
 
     // Column layout: explicit widths when set, even split otherwise; the
-    // last column absorbs any leftover width. ncols_ is cached at set_rows
-    // time so this stays O(visible rows) per frame. Shared by the header
-    // row and the row cells.
+    // last column absorbs any leftover width. ncols_ is cached at
+    // set_rows/set_column_headers time (widest row, or the header count
+    // when larger) so this stays O(visible rows) per frame. Shared by the
+    // header row and the row cells.
     const std::vector<float> col_w = compute_column_widths(r.w);
 
     // Header row on top (also with empty rows: an empty sortable table

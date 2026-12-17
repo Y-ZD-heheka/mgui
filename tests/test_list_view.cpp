@@ -582,6 +582,182 @@ TEST(ListViewTest, HeaderDrawsSurfaceAndIndicatorAboveRows) {
     EXPECT_TRUE(has_accent_quad(f2, 0.0f, 28.0f));
 }
 
+// ---------------------------------------------------------------------------
+// Empty table with headers: titles + click geometry must survive. Regression
+// guard: ncols_ used to be derived from rows_ only, so an empty table with
+// headers set drew a bare 28px background strip (ncols_ == 0 -> empty column
+// widths -> ncells == 0 in draw_header) and swallowed header clicks without
+// ever sorting.
+// ---------------------------------------------------------------------------
+
+// Acceptance (1): set_rows({}) + two headers -> the header band carries the
+// text quads of BOTH column titles ("Name" = 4 glyphs in column 1, "Age" =
+// 3 glyphs in column 2), on top of the background strip.
+TEST(ListViewTest, EmptyTableWithHeadersDrawsColumnTitles) {
+    const Theme theme;
+    ListView list;
+    list.set_bounds(0, 0, 200, 140); // 2 columns of 100px each
+    list.set_rows({});
+    list.set_column_headers({"Name", "Age"});
+
+    render::Frame f = draw_widget(list, 200, 140);
+
+    // The header background strip is still there (pre-fix this was ALL that
+    // was drawn).
+    bool header_bg = false;
+    for (const auto& q : f.quads) {
+        if (q.texture == render::TextureSlot::Solid &&
+            q.color.r == theme.control_bg.r &&
+            q.color.g == theme.control_bg.g &&
+            q.color.b == theme.control_bg.b &&
+            q.color.a == theme.control_bg.a &&
+            std::abs(q.y) < 0.01f &&
+            std::abs(q.h - ListView::kHeaderHeight) < 0.01f) {
+            header_bg = true;
+        }
+    }
+    EXPECT_TRUE(header_bg) << "header background quad not emitted";
+
+    // With empty rows the ONLY glyph (Atlas) quads in the frame are the
+    // header titles: "Name" (4) + "Age" (3) == 7.
+    int glyph_quads = 0;
+    bool first_col_text = false;  // "Name" starts at x = 10 (column 1)
+    bool second_col_text = false; // "Age" starts at x = 110 (column 2)
+    for (const auto& q : f.quads) {
+        if (q.texture != render::TextureSlot::Atlas) continue;
+        glyph_quads++;
+        if (q.x < 100.0f) first_col_text = true;
+        if (q.x >= 100.0f) second_col_text = true;
+    }
+    EXPECT_EQ(glyph_quads, 7)
+        << "expected one glyph quad per title character";
+    EXPECT_TRUE(first_col_text) << "column 1 title text not drawn";
+    EXPECT_TRUE(second_col_text) << "column 2 title text not drawn";
+}
+
+// Acceptance (2): on the same empty table, clicking the 2nd column header
+// area reports an active sort on column 1. With no rows the sort is a safe
+// no-op (row order unchanged, nothing selected, no crash), but the click
+// must no longer be swallowed.
+TEST(ListViewTest, EmptyTableHeaderClickSortsSafely) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 140); // 2 columns of 100px each
+    list->set_rows({});
+    list->set_column_headers({"Name", "Age"});
+
+    int sort_hits = 0;
+    size_t last_sort_col = 99;
+    list->on_sort = [&](size_t col, ListView::SortDirection) {
+        sort_hits++;
+        last_sort_col = col;
+    };
+    int select_hits = 0;
+    list->on_select = [&](size_t) { select_hits++; };
+
+    draw_all(root);
+
+    // Click the 2nd column header (x in [100, 200), y in the header band).
+    EXPECT_TRUE(root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14)));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+
+    const ListView::SortState s1 = list->sort_state();
+    EXPECT_TRUE(s1.active);
+    EXPECT_EQ(s1.column, 1u);
+    EXPECT_TRUE(s1.direction == ListView::SortDirection::Ascending);
+    EXPECT_EQ(list->item_count(), 0u); // row order unchanged: there are none
+    EXPECT_EQ(list->selected(), ListView::npos);
+    EXPECT_EQ(select_hits, 0); // a header click never touches selection
+    ASSERT_EQ(sort_hits, 1);
+    EXPECT_EQ(last_sort_col, 1u);
+
+    // A second click on the same column still toggles the direction on the
+    // empty table (safe no-op sort, state updates).
+    root.dispatch_mouse(mouse(MouseEventType::Down, 150, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 150, 14));
+    const ListView::SortState s2 = list->sort_state();
+    EXPECT_TRUE(s2.active);
+    EXPECT_EQ(s2.column, 1u);
+    EXPECT_TRUE(s2.direction == ListView::SortDirection::Descending);
+    EXPECT_EQ(list->item_count(), 0u);
+    EXPECT_EQ(sort_hits, 2);
+
+    // Clicking the 1st column header lands on column 0 (both columns have
+    // real hit geometry now).
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 50, 14));
+    const ListView::SortState s3 = list->sort_state();
+    EXPECT_TRUE(s3.active);
+    EXPECT_EQ(s3.column, 0u);
+    EXPECT_TRUE(s3.direction == ListView::SortDirection::Ascending);
+}
+
+// Acceptance (4): after set_rows fills the table back in, the header
+// geometry and column width allocation match the plain non-empty path
+// (rows first, headers second -- the pre-fix behaviour for non-empty data).
+// Both routes must produce byte-identical frames.
+TEST(ListViewTest, HeadersWithEmptyRowsThenRowsMatchesPlainLayout) {
+    const std::vector<std::vector<std::string>> kRows = {
+        {"Charlie", "30"}, {"Alice", "10"}};
+
+    // Route A: headers first, empty rows, then the real rows (fixed path).
+    WidgetRoot ra;
+    ra.set_bounds(0, 0, 400, 400);
+    auto* a = ra.add_child<ListView>();
+    a->set_bounds(0, 0, 200, 140);
+    a->set_column_headers({"Name", "Age"});
+    a->set_rows({});
+    a->set_rows(kRows);
+
+    // Route B: rows first, headers second (the plain path).
+    WidgetRoot rb;
+    rb.set_bounds(0, 0, 400, 400);
+    auto* b = rb.add_child<ListView>();
+    b->set_bounds(0, 0, 200, 140);
+    b->set_rows(kRows);
+    b->set_column_headers({"Name", "Age"});
+
+    render::Frame fa = draw_frame(ra, 400, 400);
+    render::Frame fb = draw_frame(rb, 400, 400);
+    ASSERT_EQ(fa.quads.size(), fb.quads.size());
+    for (size_t i = 0; i < fa.quads.size(); ++i) {
+        const render::Quad& qa = fa.quads[i];
+        const render::Quad& qb = fb.quads[i];
+        ASSERT_EQ(static_cast<int>(qa.texture), static_cast<int>(qb.texture))
+            << "quad " << i;
+        ASSERT_FLOAT_EQ(qa.x, qb.x) << "quad " << i;
+        ASSERT_FLOAT_EQ(qa.y, qb.y) << "quad " << i;
+        ASSERT_FLOAT_EQ(qa.w, qb.w) << "quad " << i;
+        ASSERT_FLOAT_EQ(qa.h, qb.h) << "quad " << i;
+        ASSERT_EQ(qa.color.r, qb.color.r) << "quad " << i;
+        ASSERT_EQ(qa.color.g, qb.color.g) << "quad " << i;
+        ASSERT_EQ(qa.color.b, qb.color.b) << "quad " << i;
+        ASSERT_EQ(qa.color.a, qb.color.a) << "quad " << i;
+    }
+
+    // Sanity on the shared geometry: even split -> 100px columns, so the
+    // 2nd column's header title glyphs start past the midpoint, and both
+    // columns' header titles are drawn. Header titles are clipped to the
+    // header cells (clip band == [0, kHeaderHeight]); row text is clipped
+    // to the row area below (clip_y >= kHeaderHeight), so the clip rect --
+    // not the raw quad y -- separates the two (a row-0 glyph's unclipped
+    // rect can reach a few px above the row-area top).
+    int header_glyphs = 0;
+    bool second_col = false;
+    for (const auto& q : fa.quads) {
+        if (q.texture != render::TextureSlot::Atlas || q.clip_h <= 0.0f) {
+            continue;
+        }
+        if (q.clip_y + q.clip_h <= ListView::kHeaderHeight + 0.01f) {
+            header_glyphs++;
+            if (q.x >= 100.0f) second_col = true;
+        }
+    }
+    EXPECT_EQ(header_glyphs, 7); // "Name" (4) + "Age" (3)
+    EXPECT_TRUE(second_col);
+}
+
 // Virtualization guard: per-frame work must depend on the visible window,
 // not on the total row count (draw used to scan every row for the column
 // count, making huge lists steal frame budget).
