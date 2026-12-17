@@ -19,8 +19,23 @@ uint64_t Application::now_ms() { return g_now_ms(); }
 
 Application::Application(AppConfig cfg)
     : cfg_(std::move(cfg)),
-      theme_(cfg_.light_theme ? widgets::Theme::light() : widgets::Theme::dark()),
+      theme_(cfg_.high_contrast
+                 ? widgets::Theme::high_contrast()
+                 : (cfg_.light_theme ? widgets::Theme::light()
+                                     : widgets::Theme::dark())),
       pool_(static_cast<unsigned>(std::max(0, cfg_.pool_threads))) {}
+
+void Application::set_theme(const widgets::Theme& theme) {
+    theme_ = theme;
+    // Request a redraw so the next frame is built with the new theme.
+    // root_.invalidate is wired to invalidate() in init(); before init it
+    // is unset, so fall back to the public entry point directly.
+    if (root_.invalidate) {
+        root_.invalidate();
+    } else {
+        invalidate();
+    }
+}
 
 Application::~Application() {
     stop();

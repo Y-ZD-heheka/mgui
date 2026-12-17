@@ -44,6 +44,8 @@ struct AppConfig {
     bool vsync = true;
     int pool_threads = 0; // 0 = auto (hardware_concurrency - 2)
     bool light_theme = false;
+    // High-contrast theme at startup; takes precedence over light_theme.
+    bool high_contrast = false;
     std::wstring font_face = L"Segoe UI";
 };
 
@@ -73,6 +75,13 @@ public:
     debug::DebugController& debug() { return debug_; }
     const widgets::Theme& theme() const { return theme_; }
     Vec2 client_size() const { return window_.client_size(); }
+
+    // UI thread: swaps the active theme at runtime. The next frame is
+    // rebuilt with the new theme (requests an invalidate through the
+    // root_.invalidate wiring set up in init()). Note: font_size and
+    // motion_scale are baked/wired once at init(); pick themes whose
+    // font_size matches unless you re-init.
+    void set_theme(const widgets::Theme& theme);
 
     // Thread-safe: schedules a new UI frame (lazy rendering wake-up).
     void invalidate();
