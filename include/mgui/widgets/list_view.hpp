@@ -7,6 +7,11 @@
 // keyboard (Up/Down/Home/End/PageUp/PageDown, Enter/Space) drives selection
 // with automatic scroll-into-view.
 //
+// Multi-selection: Ctrl+click toggles a row in the selection set
+// (selected_indices()), Shift+click selects the range from the anchor row
+// (set by the last plain/Ctrl click) to the clicked row; every selected row
+// is drawn highlighted.
+//
 // Optional column headers (set_column_headers) draw a fixed-height header
 // row at the top; clicking a header sorts the rows by that column (first
 // click ascending, further clicks toggle, stable sort) with the selection
@@ -87,9 +92,23 @@ public:
     std::function<void(size_t, SortDirection)> on_sort;
 
     // ---- Selection ----
+    // Primary selected row (npos when nothing is selected). For multi-
+    // selections this is the most recently clicked / toggled row.
     size_t selected() const { return selected_; }
-    // Out-of-range indices clear the selection. notify=true fires on_select.
+    // Out-of-range indices clear the selection (single-select semantics:
+    // replaces any multi-selection with just row i). notify=true fires
+    // on_select.
     void set_selected(size_t i, bool notify = false);
+
+    // ---- Multi-selection ----
+    // Selected row indices, ascending and duplicate-free. A plain left
+    // click selects exactly one row; Ctrl+click toggles the clicked row in
+    // the set; Shift+click selects the whole range from the anchor row
+    // (set by the last plain click / Ctrl+click) to the clicked row.
+    // on_select fires whenever the selection changes, carrying the primary
+    // selected row (selected()).
+    const std::vector<size_t>& selected_indices() const { return sel_indices_; }
+    bool is_row_selected(size_t i) const;
 
     // ---- Scrolling ----
     float scroll_offset() const { return scroll_; }
@@ -112,6 +131,13 @@ public:
 private:
     float max_scroll() const;
     void set_scroll(float v);
+    // Replaces the selection set. `indices` is sorted, de-duplicated and
+    // clamped to the row count here; `primary` becomes selected() and the
+    // Shift anchor. notify=true fires on_select when the selection changed.
+    void apply_selection(std::vector<size_t> indices, size_t primary,
+                         bool notify);
+    // Anchor row for Shift+click range selection.
+    size_t anchor_ = npos;
     size_t row_at(float y_abs) const;
     RectF v_thumb_rect() const;
     void sync_row_tweens();
@@ -144,6 +170,10 @@ private:
     // never O(total rows), or huge lists steal frame budget.
     size_t ncols_ = 0;
     size_t selected_ = npos;
+    // Selected row indices, ascending, duplicate-free. Always contains
+    // selected_ (when selected_ != npos); kept in sync by set_selected and
+    // apply_selection, and permuted along with rows_ by sort_by.
+    std::vector<size_t> sel_indices_;
     float row_height_ = kDefaultRowHeight;
     std::vector<float> column_widths_;
     float scroll_ = 0.0f;

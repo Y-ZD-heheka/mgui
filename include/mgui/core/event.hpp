@@ -16,12 +16,23 @@ enum class MouseButton : uint8_t { Left = 0, Right = 1, Middle = 2 };
 
 enum class MouseEventType : uint8_t { Down = 0, Up = 1, Move = 2, Scroll = 3 };
 
+// Modifier keys held during an event (Ctrl/Shift/Alt).
+enum KeyMods : uint8_t {
+    ModNone = 0,
+    ModCtrl = 1,
+    ModShift = 2,
+    ModAlt = 4,
+};
+
 struct MouseEvent {
     MouseEventType type = MouseEventType::Move;
     MouseButton button = MouseButton::Left;
     Vec2 pos;          // client-area coordinates, pixels
     Vec2 pixel_delta;  // movement delta for this event
     float scroll_delta = 0.0f; // positive = scroll up (wheel away from user)
+    // Modifier keys held during this event (ModNone by default: events
+    // constructed without modifiers are unaffected).
+    uint8_t mods = ModNone;
 };
 
 enum class Key : uint8_t {
@@ -33,14 +44,6 @@ enum class Key : uint8_t {
     Shift, Control, Alt,
     A, V, C, X, Z, Y,
     F1, F2, F3, F5, F11, F12,
-};
-
-// Modifier keys held during a key event.
-enum KeyMods : uint8_t {
-    ModNone = 0,
-    ModCtrl = 1,
-    ModShift = 2,
-    ModAlt = 4,
 };
 
 struct KeyEvent {

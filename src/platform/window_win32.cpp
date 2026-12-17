@@ -248,6 +248,12 @@ LRESULT Window::wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ev.button = map_mouse_button(msg);
                 ev.pos = {static_cast<float>(GET_X_LPARAM(lp)),
                           static_cast<float>(GET_Y_LPARAM(lp))};
+                // Modifier keys held during the click (Ctrl/Shift multi-
+                // select); same idiom as the WM_KEY* path below.
+                ev.mods = 0;
+                if (GetKeyState(VK_CONTROL) & 0x8000) ev.mods |= ModCtrl;
+                if (GetKeyState(VK_SHIFT) & 0x8000) ev.mods |= ModShift;
+                if (GetKeyState(VK_MENU) & 0x8000) ev.mods |= ModAlt;
                 on_mouse(ev);
             }
             return 0;
@@ -259,6 +265,10 @@ LRESULT Window::wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ev.type = MouseEventType::Move;
                 ev.pos = {static_cast<float>(GET_X_LPARAM(lp)),
                           static_cast<float>(GET_Y_LPARAM(lp))};
+                ev.mods = 0;
+                if (GetKeyState(VK_CONTROL) & 0x8000) ev.mods |= ModCtrl;
+                if (GetKeyState(VK_SHIFT) & 0x8000) ev.mods |= ModShift;
+                if (GetKeyState(VK_MENU) & 0x8000) ev.mods |= ModAlt;
                 on_mouse(ev);
             }
             return 0;

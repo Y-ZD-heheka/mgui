@@ -24,6 +24,8 @@ void ListView::set_items(std::vector<std::string> items) {
     for (auto& item : items) rows.push_back({std::move(item)});
     set_rows(std::move(rows));
     selected_ = npos;
+    sel_indices_.clear();
+    anchor_ = npos;
     request_invalidate();
 }
 
@@ -32,6 +34,18 @@ void ListView::set_rows(std::vector<std::vector<std::string>> rows) {
     ncols_ = 0;
     for (const auto& row : rows_) ncols_ = std::max(ncols_, row.size());
     if (selected_ >= rows_.size()) selected_ = npos;
+    // Multi-selection follows the same rule: out-of-range entries drop out;
+    // a dropped primary is removed from the set as well.
+    if (selected_ == npos) {
+        sel_indices_.erase(
+            std::remove(sel_indices_.begin(), sel_indices_.end(), selected_),
+            sel_indices_.end());
+    }
+    sel_indices_.erase(
+        std::remove_if(sel_indices_.begin(), sel_indices_.end(),
+                       [n = rows_.size()](size_t i) { return i >= n; }),
+        sel_indices_.end());
+    if (anchor_ >= rows_.size()) anchor_ = npos;
     // Replacing the data invalidates any previous column sort: the new rows
     // are unsorted until the next header click.
     sort_state_ = SortState{};
@@ -59,17 +73,46 @@ const std::string& ListView::cell_text(size_t i, size_t c) const {
 // Selection
 // ---------------------------------------------------------------------------
 
+void ListView::apply_selection(std::vector<size_t> indices, size_t primary,
+                               bool notify) {
+    // Clamp to the row count, sort ascending, drop duplicates.
+    std::vector<size_t> clean;
+    clean.reserve(indices.size());
+    for (const size_t i : indices) {
+        if (i < rows_.size()) clean.push_back(i);
+    }
+    std::sort(clean.begin(), clean.end());
+    clean.erase(std::unique(clean.begin(), clean.end()), clean.end());
+
+    // The primary row must belong to the set (or the set is empty):
+    // e.g. Ctrl+clicking a selected row removes it, leaving no primary.
+    if (primary >= rows_.size() ||
+        !std::binary_search(clean.begin(), clean.end(), primary)) {
+        primary = clean.empty() ? npos : clean.back();
+    }
+    if (clean == sel_indices_ && primary == selected_) return;
+
+    sel_indices_ = std::move(clean);
+    selected_ = primary;
+    request_invalidate();
+    if (notify && on_select) on_select(selected_);
+}
+
 void ListView::set_selected(size_t i, bool notify) {
     if (i >= rows_.size()) {
-        if (selected_ == npos) return;
-        selected_ = npos;
-        request_invalidate();
+        // Clearing never notifies (existing behavior).
+        if (selected_ == npos && sel_indices_.empty()) return;
+        apply_selection({}, npos, false);
+        anchor_ = npos;
         return;
     }
-    if (i == selected_) return;
-    selected_ = i;
-    request_invalidate();
-    if (notify && on_select) on_select(i);
+    if (i == selected_ && sel_indices_ == std::vector<size_t>{i}) return;
+    apply_selection({i}, i, notify);
+    anchor_ = i;
+}
+
+bool ListView::is_row_selected(size_t i) const {
+    return std::binary_search(sel_indices_.begin(), sel_indices_.end(), i);
 }
 
 // ---------------------------------------------------------------------------
@@ -187,19 +230,22 @@ void ListView::sort_by(size_t col) {
             return dir == SortDirection::Descending ? tb < ta : ta < tb;
         });
 
+        // Old row -> new row permutation inverse (selection identity map).
+        std::vector<size_t> inv(n);
+        for (size_t i = 0; i < n; ++i) inv[order[i]] = i;
+
         const size_t sel_old = selected_;
         std::vector<std::vector<std::string>> sorted(n);
         for (size_t i = 0; i < n; ++i) sorted[i] = std::move(rows_[order[i]]);
         rows_ = std::move(sorted);
 
         if (sel_old != npos) {
-            for (size_t i = 0; i < n; ++i) {
-                if (order[i] == sel_old) {
-                    selected_ = i;
-                    break;
-                }
-            }
+            selected_ = inv[sel_old];
         }
+        // The whole multi-selection and the Shift anchor follow the same
+        // data rows (the sort is stable, so ascending order is preserved).
+        for (size_t& i : sel_indices_) i = inv[i];
+        if (anchor_ != npos) anchor_ = inv[anchor_];
     }
     // Hover and double-click tracking hold row indices; they are stale
     // after a reorder.
@@ -298,15 +344,17 @@ void ListView::draw(render::RenderContext& rc, const Theme& theme) {
             if (y + row_height_ <= top || y >= top + view_h) continue;
 
             // Row hover: full-row rect fading in via the per-row tween (E1);
-            // the selection highlight (accent) is drawn over it.
-            if (row_tweens_[i].value > 0.001f && i != selected_) {
+            // the selection highlight (accent) is drawn over it, so selected
+            // rows (primary or multi-select) skip the hover quad.
+            const bool sel = is_row_selected(i);
+            if (row_tweens_[i].value > 0.001f && !sel) {
                 const render::Color hover_bg = lerp_color(
                     theme.control_bg, theme.control_hover, row_tweens_[i].value);
                 rc.solid_rect(r.x + 2.0f, y, r.w - 4.0f, row_height_, hover_bg,
                               theme.radius_tiny);
             }
 
-            if (i == selected_) {
+            if (sel) {
                 rc.solid_rect(r.x + 2.0f, y, r.w - 4.0f, row_height_, theme.accent,
                               theme.radius_tiny);
             }
@@ -435,7 +483,35 @@ bool ListView::on_mouse(const MouseEvent& ev) {
             last_click_row_ = row;
             last_click_time_ = now;
 
-            set_selected(row, true);
+            // Selection modes (list_view.hpp "Multi-selection"):
+            //   plain click  -> single-select row (existing behavior);
+            //   Ctrl+click   -> toggle row in the selection set;
+            //   Shift+click  -> select the anchor..row range inclusive.
+            const bool ctrl = (ev.mods & ModCtrl) != 0;
+            const bool shift = (ev.mods & ModShift) != 0 && !ctrl;
+            if (ctrl) {
+                std::vector<size_t> next = sel_indices_;
+                const auto it = std::find(next.begin(), next.end(), row);
+                if (it != next.end()) {
+                    next.erase(it);
+                } else {
+                    next.push_back(row);
+                }
+                apply_selection(std::move(next), row, true);
+                anchor_ = row;
+            } else if (shift) {
+                const size_t from = (anchor_ != npos && anchor_ < rows_.size())
+                                        ? anchor_
+                                        : row;
+                const size_t lo = std::min(from, row);
+                const size_t hi = std::max(from, row);
+                std::vector<size_t> next;
+                next.reserve(hi - lo + 1);
+                for (size_t i = lo; i <= hi; ++i) next.push_back(i);
+                apply_selection(std::move(next), row, true);
+            } else {
+                set_selected(row, true); // resets to single selection
+            }
             if (dbl && on_activate) {
                 on_activate(row);
                 return true;
