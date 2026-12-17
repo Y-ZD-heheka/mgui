@@ -243,8 +243,14 @@ void ListView::sort_by(size_t col) {
             selected_ = inv[sel_old];
         }
         // The whole multi-selection and the Shift anchor follow the same
-        // data rows (the sort is stable, so ascending order is preserved).
+        // data rows. The permutation can reorder sel_indices_: a stable sort
+        // only preserves the relative order of equal keys, so two selected
+        // rows with different keys may swap positions. Re-sort afterwards to
+        // keep the "ascending, duplicate-free" invariant that
+        // is_row_selected's binary_search relies on (inv is a permutation of
+        // a duplicate-free set, so a plain sort suffices -- no re-dedup).
         for (size_t& i : sel_indices_) i = inv[i];
+        std::sort(sel_indices_.begin(), sel_indices_.end());
         if (anchor_ != npos) anchor_ = inv[anchor_];
     }
     // Hover and double-click tracking hold row indices; they are stale

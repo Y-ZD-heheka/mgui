@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <set>
 #include <string>
@@ -56,6 +57,11 @@ MouseEvent mouse(MouseEventType type, float x, float y,
 
 // Y center of row i of a header-less ListView (rows start at widget top).
 float row_y(size_t i) { return static_cast<float>(i) * 28.0f + 14.0f; }
+
+// Y center of row i of a ListView with a header row (rows start below it).
+float hrow_y(size_t i) {
+    return ListView::kHeaderHeight + static_cast<float>(i) * 28.0f + 14.0f;
+}
 
 std::vector<size_t> make_indices(std::initializer_list<size_t> xs) {
     return std::vector<size_t>(xs);
@@ -326,4 +332,139 @@ TEST(ListMultiSelectTest, HighlightQuadsMatchSelectedRows) {
                 << "highlight quad at unexpected y " << q.y;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Sort invariance: sort_by permutes sel_indices_ with the inverse sort
+// permutation. A stable sort only preserves order among equal keys, so the
+// permutation can reverse selected rows; the set must be re-sorted to keep
+// the "ascending, duplicate-free" invariant is_row_selected (binary_search)
+// relies on. Regression: an unsorted set made binary_search miss selected
+// rows -> wrong is_row_selected and lost highlight quads until the next
+// apply_selection.
+// ---------------------------------------------------------------------------
+
+TEST(ListMultiSelectTest, SortAfterMultiSelectKeepsIndicesSorted) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 200); // header 28 + 4 rows * 28 = 140
+    // Duplicate keys ("b" twice); ascending order: a, b, b, c.
+    list->set_rows({{"b"}, {"c"}, {"a"}, {"b"}});
+    list->set_column_headers({"Name"});
+    draw_all(root);
+
+    // Ctrl+click rows 1 ("c") and 2 ("a"): selection {1, 2}.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, hrow_y(1), ModCtrl));
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, hrow_y(2), ModCtrl));
+    ASSERT_EQ(list->selected_indices(), make_indices({1, 2}));
+    ASSERT_EQ(list->selected(), 2u); // primary = most recent toggle
+
+    // Click the column header: ascending sort -> a, b, b, c. The old rows
+    // move as 1 -> 3 and 2 -> 0, i.e. the permutation REVERSES the set.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 50, 14));
+    ASSERT_EQ(list->item_text(0), "a");
+    ASSERT_EQ(list->item_text(1), "b");
+    ASSERT_EQ(list->item_text(2), "b");
+    ASSERT_EQ(list->item_text(3), "c");
+
+    // selected_indices() stays ascending and duplicate-free ...
+    EXPECT_TRUE(std::is_sorted(list->selected_indices().begin(),
+                               list->selected_indices().end()));
+    EXPECT_EQ(list->selected_indices(), make_indices({0, 3}));
+    // ... and every originally selected data row resolves through the
+    // binary search (before the fix the set was {3, 0}: binary_search(3)
+    // misjudged it as unselected, dropping its highlight).
+    EXPECT_TRUE(list->is_row_selected(0)); // old row 2 ("a")
+    EXPECT_TRUE(list->is_row_selected(3)); // old row 1 ("c")
+    EXPECT_FALSE(list->is_row_selected(1));
+    EXPECT_FALSE(list->is_row_selected(2));
+    // The primary follows its data row too (old row 2 -> new row 0).
+    EXPECT_EQ(list->selected(), 0u);
+}
+
+TEST(ListMultiSelectTest, SortAfterMultiSelectHighlightQuadsMatch) {
+    const Theme theme;
+    ListView list;
+    list.set_bounds(0, 0, 200, 200); // header 28 + 4 rows * 28 = 140
+    list.set_rows({{"b"}, {"c"}, {"a"}, {"b"}});
+    list.set_column_headers({"Name"});
+
+    // Same selection-highlight quad predicate as
+    // HighlightQuadsMatchSelectedRows: accent color, full-row rect
+    // (widget width - 4 inset), one row tall.
+    auto count_highlight_quads = [&theme](const render::Frame& f) {
+        int n = 0;
+        for (const auto& q : f.quads) {
+            if (q.texture == render::TextureSlot::Solid &&
+                q.color.r == theme.accent.r && q.color.g == theme.accent.g &&
+                q.color.b == theme.accent.b && q.color.a == theme.accent.a &&
+                std::abs(q.w - 196.0f) < 0.01f &&
+                std::abs(q.h - 28.0f) < 0.01f) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    // Ctrl+click rows 1 and 2, then sort ascending via a header click.
+    list.on_mouse(mouse(MouseEventType::Down, 50, hrow_y(1), ModCtrl));
+    list.on_mouse(mouse(MouseEventType::Down, 50, hrow_y(2), ModCtrl));
+    list.on_mouse(mouse(MouseEventType::Down, 50, 14));
+    ASSERT_EQ(list.selected_indices().size(), 2u);
+    ASSERT_TRUE(std::is_sorted(list.selected_indices().begin(),
+                               list.selected_indices().end()));
+
+    // Both selected rows must still draw their accent highlight (before
+    // the fix is_row_selected missed one row and only 1 quad was drawn).
+    render::Frame f = draw_widget(list, 200, 200);
+    EXPECT_EQ(count_highlight_quads(f),
+              static_cast<int>(list.selected_indices().size()));
+
+    // Each highlight sits exactly at the y of a selected row (header
+    // offset included via row_bounds).
+    std::set<float> selected_ys;
+    for (const size_t i : list.selected_indices()) {
+        selected_ys.insert(list.row_bounds(i).y);
+    }
+    for (const auto& q : f.quads) {
+        if (q.texture == render::TextureSlot::Solid &&
+            q.color.r == theme.accent.r && q.color.g == theme.accent.g &&
+            q.color.b == theme.accent.b && q.color.a == theme.accent.a &&
+            std::abs(q.w - 196.0f) < 0.01f &&
+            std::abs(q.h - 28.0f) < 0.01f) {
+            EXPECT_TRUE(selected_ys.count(q.y) > 0)
+                << "highlight quad at unexpected y " << q.y;
+        }
+    }
+}
+
+TEST(ListMultiSelectTest, SortKeepsShiftAnchorOnSameDataRow) {
+    WidgetRoot root;
+    root.set_bounds(0, 0, 400, 400);
+    auto* list = root.add_child<ListView>();
+    list->set_bounds(0, 0, 200, 200);
+    list->set_rows({{"b"}, {"c"}, {"a"}, {"b"}});
+    list->set_column_headers({"Name"});
+    draw_all(root);
+
+    // Ctrl+click rows 1 ("c") and 2 ("a"): the Shift anchor is row 2.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, hrow_y(1), ModCtrl));
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, hrow_y(2), ModCtrl));
+
+    // Sort ascending: the anchored data row "a" (old row 2) lands at new
+    // index 0; the anchor must follow it.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, 14));
+    root.dispatch_mouse(mouse(MouseEventType::Up, 50, 14));
+    ASSERT_EQ(list->item_text(0), "a");
+    ASSERT_EQ(list->item_text(1), "b");
+    ASSERT_EQ(list->item_text(2), "b");
+
+    // Shift+click new row 2 extends from the anchored data row ("a", new
+    // index 0) through row 2 -> {0, 1, 2}. A stale/unpermuted anchor (2)
+    // would collapse the range to just {2}.
+    root.dispatch_mouse(mouse(MouseEventType::Down, 50, hrow_y(2), ModShift));
+    EXPECT_EQ(list->selected_indices(), make_indices({0, 1, 2}));
+    EXPECT_EQ(list->selected(), 2u); // primary = clicked row
 }
