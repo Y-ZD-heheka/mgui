@@ -365,7 +365,9 @@ bool TextBox::on_mouse(const MouseEvent& ev) {
 }
 
 bool TextBox::on_key(const KeyEvent& ev) {
-    if (!ev.down) return false;
+    // Disabled guards: the root skips disabled widgets when bubbling, but a
+    // direct call must stay inert too (matches SpinBox::on_key's guard).
+    if (!enabled || !ev.down) return false;
     const bool ctrl = (ev.mods & ModCtrl) != 0;
     const bool shift = (ev.mods & ModShift) != 0;
 
@@ -443,7 +445,7 @@ bool TextBox::on_key(const KeyEvent& ev) {
 }
 
 bool TextBox::on_char(uint32_t codepoint) {
-    if (!focused) return false;
+    if (!enabled || !focused) return false;
     if (codepoint < 0x20 && codepoint != 0) return false;
     replace_selection(encode_utf8(codepoint));
     return true;

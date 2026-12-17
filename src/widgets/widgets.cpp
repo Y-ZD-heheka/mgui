@@ -424,7 +424,12 @@ bool WidgetRoot::dispatch_key(const KeyEvent& ev) {
     // dialog that was closed without clearing focus) would bubble through
     // the hidden dialog and re-trigger it (Dialog::on_key handles Enter).
     if (!chain_visible(target)) target = this;
+    // Bubble up until consumed, skipping disabled widgets -- same gating as
+    // dispatch_mouse: a disabled control must never receive (or swallow)
+    // key events. The chain still walks past a disabled target up to its
+    // parents (the root handles Tab), so only the disabled subtree is inert.
     for (Widget* w = target; w; w = w->parent) {
+        if (!w->enabled) continue;
         if (w->on_key(ev)) return true;
     }
     return false;
@@ -438,9 +443,11 @@ bool WidgetRoot::dispatch_char(uint32_t codepoint) {
     } else {
         target = focused_ ? focused_ : this;
     }
-    // Same hidden-subtree gate as dispatch_key.
+    // Same hidden-subtree gate as dispatch_key, plus the same disabled
+    // gating (a disabled control never receives characters).
     if (!chain_visible(target)) target = this;
     for (Widget* w = target; w; w = w->parent) {
+        if (!w->enabled) continue;
         if (w->on_char(codepoint)) return true;
     }
     return false;
