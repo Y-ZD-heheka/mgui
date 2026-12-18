@@ -254,7 +254,26 @@ std::string TextBox::selected_text() const {
     return text_.substr(byte_of(a), byte_of(b) - byte_of(a));
 }
 
+void TextBox::push_undo() {
+    undo_stack_.emplace_back(text_, caret_);
+}
+
+void TextBox::undo() {
+    if (undo_stack_.empty()) return;
+    std::pair<std::string, size_t> snap = std::move(undo_stack_.back());
+    undo_stack_.pop_back();
+    text_ = std::move(snap.first);
+    caret_ = snap.second;
+    sel_anchor_ = caret_; // undo clears any selection
+    rebuild_offsets();
+    request_invalidate();
+    if (on_change_) on_change_(text_);
+}
+
 void TextBox::replace_selection(const std::string& utf8) {
+    // Every caller here is a text-mutating edit (char input, paste, cut,
+    // Backspace/Delete over a selection): snapshot for Ctrl+Z first.
+    push_undo();
     size_t a = std::min(sel_anchor_, caret_);
     size_t b = std::max(sel_anchor_, caret_);
     text_.replace(byte_of(a), byte_of(b) - byte_of(a), utf8);
@@ -396,6 +415,14 @@ bool TextBox::on_key(const KeyEvent& ev) {
         }
         return true;
     }
+    if (ctrl && ev.key == Key::Z) {
+        // Undo: pops the newest pre-edit snapshot, restoring text/caret and
+        // clearing the selection. Empty stack is a no-op (key still
+        // consumed). No redo: edits after an undo push onto the remaining
+        // stack, keeping the history linear.
+        undo();
+        return true;
+    }
 
     switch (ev.key) {
         case Key::Left:
@@ -424,6 +451,7 @@ bool TextBox::on_key(const KeyEvent& ev) {
                 return true;
             }
             if (caret_ > 0) {
+                push_undo();
                 size_t b = byte_of(caret_ - 1);
                 text_.erase(b, byte_of(caret_) - b);
                 caret_--;
@@ -440,6 +468,7 @@ bool TextBox::on_key(const KeyEvent& ev) {
                 return true;
             }
             if (caret_ < cp_count()) {
+                push_undo();
                 size_t b = byte_of(caret_);
                 size_t e = (caret_ + 1 < cp_count()) ? byte_of(caret_ + 1)
                                                      : text_.size();

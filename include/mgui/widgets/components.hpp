@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mgui::widgets {
@@ -27,7 +28,8 @@ private:
 
 // ---------------------------------------------------------------------------
 // TextBox: single-line editable text with caret, selection (shift/arrows,
-// Ctrl+A), clipboard copy/paste (Ctrl+C/V) and placeholder text.
+// Ctrl+A), clipboard copy/paste/cut (Ctrl+C/V/X), step-by-step undo of
+// edits (Ctrl+Z) and placeholder text.
 // ---------------------------------------------------------------------------
 class TextBox : public Widget {
 public:
@@ -56,12 +58,19 @@ private:
     void replace_selection(const std::string& utf8);
     void copy_selection();
     void paste();
+    // Records the pre-edit state (text_, caret_) for Ctrl+Z. Called before
+    // every text-mutating operation: char input, Backspace/Delete, cut,
+    // paste. Undo pops the newest snapshot; a new edit pushes onto whatever
+    // remains, so the history stays linear (no redo).
+    void push_undo();
+    void undo();
     // Prefix widths measured once per draw, reused by click hit-testing.
     void measure_prefixes(render::RenderContext& rc) const;
     float prefix_width(size_t cp) const;
 
     std::string text_;
     std::string placeholder_;
+    std::vector<std::pair<std::string, size_t>> undo_stack_; // (text_, caret_)
     std::vector<size_t> offsets_; // byte offset per codepoint (+1 sentinel)
     mutable std::vector<float> prefix_widths_;
     mutable bool prefix_widths_valid_ = false;
