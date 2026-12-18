@@ -183,6 +183,84 @@ Widget* Widget::find_at(Vec2 point_abs) const {
     return const_cast<Widget*>(this);
 }
 
+Widget* Widget::insert_child(size_t index, std::unique_ptr<Widget> w) {
+    if (!w) return nullptr;
+    Widget* raw = w.get();
+    index = std::min(index, children_.size());
+    raw->parent = this;
+    child_ops_.push_back({Widget::ChildOp::Inserted, index, 0});
+    children_.insert(children_.begin() + static_cast<std::ptrdiff_t>(index),
+                     std::move(w));
+    on_child_added(raw);
+    return raw;
+}
+
+std::unique_ptr<Widget> Widget::remove_child(size_t index) {
+    if (index >= children_.size()) return nullptr;
+    std::unique_ptr<Widget> w = std::move(children_[index]);
+    children_.erase(children_.begin() + static_cast<std::ptrdiff_t>(index));
+    // Log the erasure BEFORE handing ownership out: the layout containers
+    // replay child_ops_ to shift their positional caches in lockstep.
+    child_ops_.push_back({Widget::ChildOp::Erased, index, 0});
+    w->parent = nullptr;
+    on_child_removed(w.get());
+    // The root may still reference the removed widget (or one of its
+    // descendants) as focus/hover/capture/modal/tooltip target; drop those
+    // so nothing dangles once the caller destroys it.
+    Widget* root = this;
+    while (root->parent) root = root->parent;
+    if (auto* r = dynamic_cast<WidgetRoot*>(root)) r->forget_widget(w.get());
+    request_invalidate();
+    return w;
+}
+
+std::unique_ptr<Widget> Widget::remove_child(Widget* child) {
+    if (!child) return nullptr;
+    for (size_t i = 0; i < children_.size(); ++i) {
+        if (children_[i].get() == child) return remove_child(i);
+    }
+    return nullptr;
+}
+
+void Widget::raise_child(Widget* child) {
+    if (!child) return;
+    size_t from = children_.size();
+    for (size_t i = 0; i < children_.size(); ++i) {
+        if (children_[i].get() == child) {
+            from = i;
+            break;
+        }
+    }
+    // Not a direct child, or already topmost: nothing to do.
+    if (from == children_.size() || from + 1 == children_.size()) return;
+    std::unique_ptr<Widget> w = std::move(children_[from]);
+    children_.erase(children_.begin() + static_cast<std::ptrdiff_t>(from));
+    // One Moved op (not erase+insert): the replay must CARRY the moved
+    // entry's value to `to`, not plant an unset placeholder there.
+    child_ops_.push_back({Widget::ChildOp::Moved, from, children_.size()});
+    children_.push_back(std::move(w));
+    request_invalidate();
+}
+
+void Widget::lower_child(Widget* child) {
+    if (!child) return;
+    size_t from = children_.size();
+    for (size_t i = 0; i < children_.size(); ++i) {
+        if (children_[i].get() == child) {
+            from = i;
+            break;
+        }
+    }
+    // Not a direct child, or already bottommost: nothing to do.
+    if (from == children_.size() || from == 0) return;
+    std::unique_ptr<Widget> w = std::move(children_[from]);
+    children_.erase(children_.begin() + static_cast<std::ptrdiff_t>(from));
+    // See raise_child: one Moved op so the cache entry travels with it.
+    child_ops_.push_back({Widget::ChildOp::Moved, from, 0});
+    children_.insert(children_.begin(), std::move(w));
+    request_invalidate();
+}
+
 void Widget::draw_outline(render::RenderContext& rc, const RectF& r,
                           render::Color color, float thickness) {
     rc.solid_rect(r.x, r.y, r.w, thickness, color);                    // top
@@ -216,6 +294,11 @@ float Widget::root_motion_scale() const {
 }
 
 void Widget::draw(render::RenderContext& rc, const Theme& theme) {
+    // Widgets without a consuming layout pass drop the structural log
+    // here. The layout containers replay (and clear) child_ops_ earlier
+    // in their draw via relayout_if_needed -> layout_children, so this
+    // only trims plain widgets that never read it.
+    child_ops_.clear();
     if (debug_bounds) {
         draw_outline(rc, absolute_bounds(), {255, 80, 80, 200});
     }
@@ -482,6 +565,27 @@ bool is_within_widget(Widget* node, Widget* ancestor) {
     return false;
 }
 } // namespace
+
+void WidgetRoot::forget_widget(Widget* w) {
+    if (!w) return;
+    // A removed subtree takes everything inside it with it: drop every
+    // root-level reference pointing at `w` or at one of its (former)
+    // descendants. is_within_widget walks the parent chain, which is still
+    // intact below `w` -- remove_child only cleared `w`'s own parent link.
+    if (hovered_ && is_within_widget(hovered_, w)) hovered_ = nullptr;
+    if (focused_ && is_within_widget(focused_, w)) set_focus(nullptr);
+    if (capture_ && is_within_widget(capture_, w)) {
+        capture_ = nullptr;
+        erase_capture_button(this);
+    }
+    if (modal_ && is_within_widget(modal_, w)) modal_ = nullptr;
+    if (tooltip_candidate_ && is_within_widget(tooltip_candidate_, w)) {
+        tooltip_candidate_ = nullptr;
+    }
+    if (tooltip_shown_ && is_within_widget(tooltip_shown_, w)) {
+        tooltip_shown_ = nullptr;
+    }
+}
 
 bool WidgetRoot::dispatch_key(const KeyEvent& ev) {
     Widget* target;

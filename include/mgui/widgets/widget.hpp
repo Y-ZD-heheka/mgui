@@ -59,6 +59,31 @@ public:
     Widget& operator=(const Widget&) = delete;
 
     // ---- Tree ----
+    // Record of one structural change that SHIFTS child indices
+    // (insert_child / remove_child / raise_child / lower_child), expressed
+    // as a children() index. Plain appends (add_child/add_owned) are NOT
+    // logged: they never shift existing indices, and logging them would
+    // fight caches the app pre-configures by index (FlowLayout's
+    // set_child_width, SplitPane's set_stretch) before the next layout.
+    // Containers with per-child POSITIONAL caches (GridLayout's
+    // placements_, FlowLayout's child_ws_, SplitPane's sizes_ /
+    // min_extents_ / stretches_ / collapsible_) replay child_ops_ in their
+    // layout pass so the caches stay aligned with children(); containers
+    // with POINTER caches (DockPanel's docks_/extents_, AnchorLayout's
+    // anchors_, FormLayout's rows_) prune dead entries by identity
+    // instead. Widget::draw clears the log for widgets that never consume
+    // it.
+    struct ChildOp {
+        enum Kind : uint8_t {
+            Inserted, // a new child took `index` (cache gets an unset entry)
+            Erased,   // the child at `index` was removed (cache entry goes)
+            Moved,    // z-order change: the child moved index -> `to`
+        };
+        Kind kind;
+        size_t index; // Inserted/Erased: children() position; Moved: source
+        size_t to = 0; // Moved: target position (final index after the move)
+    };
+
     template <typename T, typename... Args>
     T* add_child(Args&&... args) {
         auto w = std::make_unique<T>(std::forward<Args>(args)...);
@@ -77,6 +102,34 @@ public:
         on_child_added(raw);
         return raw;
     }
+
+    // Inserts an owned widget at `index` (clamped to [0, children().size()]).
+    // Returns the inserted widget, or nullptr for an empty ownership.
+    // Fires on_child_added like add_owned.
+    Widget* insert_child(size_t index, std::unique_ptr<Widget> w);
+
+    // Removes the child at `index` and transfers its ownership to the
+    // caller (nullptr when the index is out of range). The removed widget
+    // is detached (parent == nullptr) before on_child_removed fires; any
+    // root-level references to it or to widgets inside its subtree
+    // (focus/hover/capture/modal/tooltip) are dropped via
+    // WidgetRoot::forget_widget. The log entry lets the layout containers'
+    // positional caches shift in lockstep (see ChildOp).
+    std::unique_ptr<Widget> remove_child(size_t index);
+
+    // Pointer overload: removes `child` when it is a direct child,
+    // otherwise returns nullptr without touching the tree.
+    std::unique_ptr<Widget> remove_child(Widget* child);
+
+    // ---- Z-order ----
+    // Draw and hit-test order follow children() order: later entries draw
+    // on top and win hit tests (find_at walks children_ in reverse).
+    // raise_child moves `child` to the top, lower_child to the bottom;
+    // both are no-ops when `child` is not a direct child or already sits
+    // at the target end. The move is logged as erase+insert so positional
+    // caches (SplitPane sizes_, ...) follow the new order.
+    void raise_child(Widget* child);
+    void lower_child(Widget* child);
 
     const std::vector<std::unique_ptr<Widget>>& children() const {
         return children_;
@@ -138,6 +191,14 @@ public:
     // container's own bounds did not change. Default: no-op.
     virtual void on_child_added(Widget* child) { (void)child; }
 
+    // Fired by remove_child after the child was erased from children_,
+    // detached (parent == nullptr) and logged in child_ops_. The widget is
+    // still alive (its ownership was transferred to the caller). Default:
+    // no-op. Containers with positional caches do not need to override
+    // this -- their layout passes replay child_ops_ -- but applications
+    // and future containers can hook it for cleanup.
+    virtual void on_child_removed(Widget* child) { (void)child; }
+
     // ---- Context menu ----
     // Attaches a ContextMenu (raw, non-owning pointer; the menu stays owned
     // by the widget tree, typically a child of the root) to this widget.
@@ -185,6 +246,10 @@ protected:
     RectF bounds_;
     std::vector<std::unique_ptr<Widget>> children_;
     ContextMenu* context_menu_ = nullptr;
+    // Ordered structural-change log (see ChildOp). Consumed (replayed and
+    // cleared) by the layout containers' passes in layouts.cpp; Widget::draw
+    // clears it for widgets that never consume it.
+    std::vector<ChildOp> child_ops_;
 };
 
 // Root-level event dispatch: finds the target widget, updates hover/focus,
@@ -248,6 +313,13 @@ public:
 
     // Cursor hint of the widget under the mouse (for SetCursor).
     CursorHint cursor_hint_at(const Vec2& pos) const;
+
+    // Drops every root-level raw reference to `w` or to a widget inside
+    // `w`'s subtree: focus, hover, mouse capture, modal and tooltip state.
+    // Called by Widget::remove_child so a removed widget (and everything
+    // below it) can never be reached through the root afterwards; a
+    // dangling focused_ would otherwise keep receiving key events.
+    void forget_widget(Widget* w);
 
 private:
     Widget* hovered_ = nullptr;

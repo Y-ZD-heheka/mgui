@@ -84,6 +84,71 @@ bool vis_mask_matches(const Widget& w, const std::vector<uint8_t>& cached) {
     return true;
 }
 
+// Structural-change log replay (see Widget::ChildOp in widget.hpp):
+// applies the parent's pending add/insert/remove/raise/lower log to a
+// per-child POSITIONAL cache so erasures/insertions shift the cache in
+// lockstep with children(). `def` is the cache's "unset" value (0 for
+// extents/widths, 1 for stretch weights, true for collapsible flags,
+// default Placement{} for grid placements). Ops whose index falls past a
+// short cache are skipped: a short cache means "all entries unset", and
+// inserting the unset default keeps that semantics.
+template <typename T>
+void replay_child_ops(const std::vector<Widget::ChildOp>& ops,
+                      std::vector<T>& cache, const T& def) {
+    for (const Widget::ChildOp& op : ops) {
+        switch (op.kind) {
+            case Widget::ChildOp::Erased:
+                if (op.index < cache.size()) {
+                    cache.erase(cache.begin() +
+                                static_cast<std::ptrdiff_t>(op.index));
+                }
+                break;
+            case Widget::ChildOp::Inserted:
+                if (cache.size() < op.index) cache.resize(op.index, def);
+                cache.insert(
+                    cache.begin() + static_cast<std::ptrdiff_t>(op.index),
+                    def);
+                break;
+            case Widget::ChildOp::Moved:
+                // Z-order change: the entry's VALUE travels with the child
+                // (an erase+insert pair would plant an unset placeholder
+                // and lose it). Ops past a short cache are no-ops, same
+                // as the other kinds.
+                if (op.index < cache.size()) {
+                    const T value = cache[op.index];
+                    cache.erase(cache.begin() +
+                                static_cast<std::ptrdiff_t>(op.index));
+                    const size_t to =
+                        std::min(op.to, cache.size());
+                    cache.insert(cache.begin() + static_cast<std::ptrdiff_t>(to),
+                                 value);
+                }
+                break;
+        }
+    }
+}
+
+// SplitPane keeps four positional caches that must shift together.
+template <typename BoolVec>
+void replay_split_ops(const std::vector<Widget::ChildOp>& ops,
+                      std::vector<float>& sizes, std::vector<float>& mins,
+                      std::vector<float>& stretches, BoolVec& collapsible) {
+    replay_child_ops(ops, sizes, 0.0f);
+    replay_child_ops(ops, mins, 0.0f);
+    replay_child_ops(ops, stretches, 1.0f);
+    replay_child_ops(ops, collapsible, true);
+}
+
+// True when `c` is still a direct child of `w`. Pointer comparison only --
+// safe for cache entries whose widget was already destroyed (a dangling
+// pointer never matches a live child).
+bool is_direct_child(const Widget& w, Widget* c) {
+    for (const auto& kid : w.children()) {
+        if (kid.get() == c) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -127,6 +192,11 @@ void GridLayout::place(Widget* w, size_t row, size_t col, size_t row_span,
         if (children()[index].get() == w) { found = true; break; }
     }
     if (!found) return; // only current children can be placed
+    // Align placements_ with children() before writing: pending structural
+    // ops (remove_child/insert_child since the last layout) would otherwise
+    // shift the entry written below out of place.
+    replay_child_ops(child_ops_, placements_, Placement{});
+    child_ops_.clear();
     if (row >= rows_) row = rows_ - 1;
     if (col >= cols_) col = cols_ - 1;
     row_span = std::clamp(row_span, static_cast<size_t>(1), rows_ - row);
@@ -138,6 +208,10 @@ void GridLayout::place(Widget* w, size_t row, size_t col, size_t row_span,
 }
 
 void GridLayout::layout_children() {
+    // Shift explicit placements in lockstep with children() (remove_child /
+    // insert_child / raise / lower are logged as ChildOps on the parent).
+    replay_child_ops(child_ops_, placements_, Placement{});
+    child_ops_.clear();
     // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
     vis_mask_capture(*this, last_vis_);
     // Hidden children are excluded from layout entirely (draw and hit test
@@ -242,6 +316,10 @@ void GridLayout::layout_children() {
 }
 
 void GridLayout::relayout_if_needed() {
+    // Pending structural ops (remove/insert/z-order -- no on_child_removed
+    // override exists for them) invalidate the cached layout just like
+    // on_child_added's dirty flag.
+    if (!child_ops_.empty()) dirty_ = true;
     // A child visibility flip (raw field, no change hook) invalidates the
     // cached layout exactly like a structural change.
     if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
@@ -268,6 +346,10 @@ void GridLayout::draw(render::RenderContext& rc, const Theme& theme) {
 // ---------------------------------------------------------------------------
 
 void FlowLayout::layout_children() {
+    // Shift explicit child widths in lockstep with children() (child_ws_
+    // is keyed by child index; see Widget::ChildOp).
+    replay_child_ops(child_ops_, child_ws_, 0.0f);
+    child_ops_.clear();
     // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
     vis_mask_capture(*this, last_vis_);
     const size_t n = children().size();
@@ -302,6 +384,8 @@ void FlowLayout::layout_children() {
 }
 
 void FlowLayout::relayout_if_needed() {
+    // Pending structural ops invalidate the cached layout (see GridLayout).
+    if (!child_ops_.empty()) dirty_ = true;
     // A child visibility flip (raw field, no change hook) invalidates the
     // cached layout exactly like a structural change.
     if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
@@ -337,6 +421,16 @@ void FormLayout::add_row(std::unique_ptr<Widget> label,
 }
 
 void FormLayout::layout_children() {
+    // Drop rows whose label/field left the tree (remove_child): rows_ holds
+    // raw pointers that the measurement/layout loops below dereference, so
+    // a removed widget must not stay referenced. Pruning compares pointers
+    // only -- safe even when the widget was already destroyed.
+    rows_.erase(std::remove_if(rows_.begin(), rows_.end(),
+                               [this](const Row& r) {
+        return !is_direct_child(*this, r.label) ||
+               !is_direct_child(*this, r.field);
+    }),
+                rows_.end());
     // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
     vis_mask_capture(*this, last_vis_);
     float label_w = label_w_;
@@ -368,6 +462,8 @@ void FormLayout::layout_children() {
 }
 
 void FormLayout::relayout_if_needed() {
+    // Pending structural ops invalidate the cached layout (see GridLayout).
+    if (!child_ops_.empty()) dirty_ = true;
     // A child visibility flip (raw field, no change hook) invalidates the
     // cached layout exactly like a structural change.
     if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
@@ -405,6 +501,14 @@ void AnchorLayout::set_anchor(Widget* w, const AnchorSpec& spec) {
 }
 
 void AnchorLayout::layout_children() {
+    // Drop anchors of children that left the tree (remove_child): the loop
+    // below dereferences each anchored widget, so dead entries must go
+    // first. Pointer comparison only -- no dereference of a destroyed widget.
+    anchors_.erase(std::remove_if(anchors_.begin(), anchors_.end(),
+                                  [this](const std::pair<Widget*, AnchorSpec>& e) {
+        return !is_direct_child(*this, e.first);
+    }),
+                   anchors_.end());
     // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
     vis_mask_capture(*this, last_vis_);
     const RectF& b = bounds();
@@ -435,6 +539,8 @@ void AnchorLayout::layout_children() {
 }
 
 void AnchorLayout::relayout_if_needed() {
+    // Pending structural ops invalidate the cached layout (see GridLayout).
+    if (!child_ops_.empty()) dirty_ = true;
     // A child visibility flip (raw field, no change hook) invalidates the
     // cached layout exactly like a structural change.
     if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
@@ -460,6 +566,11 @@ void AnchorLayout::draw(render::RenderContext& rc, const Theme& theme) {
 // ---------------------------------------------------------------------------
 
 void SplitPane::set_min_extent(size_t i, float px) {
+    // Align the positional caches with children() first: pending structural
+    // ops would otherwise make index `i` address the wrong pane's entry.
+    replay_split_ops(child_ops_, sizes_, min_extents_, stretches_,
+                     collapsible_);
+    child_ops_.clear();
     if (i >= min_extents_.size()) min_extents_.resize(i + 1, 0.0f);
     min_extents_[i] = px;
     // Same eager-relayout contract as set_collapsible: the floor must take
@@ -469,12 +580,18 @@ void SplitPane::set_min_extent(size_t i, float px) {
 }
 
 void SplitPane::set_collapsible(size_t i, bool v) {
+    replay_split_ops(child_ops_, sizes_, min_extents_, stretches_,
+                     collapsible_);
+    child_ops_.clear();
     if (i >= collapsible_.size()) collapsible_.resize(i + 1, true);
     collapsible_[i] = v;
     relayout_if_needed();
 }
 
 void SplitPane::set_stretch(size_t i, float factor) {
+    replay_split_ops(child_ops_, sizes_, min_extents_, stretches_,
+                     collapsible_);
+    child_ops_.clear();
     if (i >= stretches_.size()) stretches_.resize(i + 1, 1.0f);
     stretches_[i] = factor;
     dirty_ = true;
@@ -482,6 +599,11 @@ void SplitPane::set_stretch(size_t i, float factor) {
 }
 
 void SplitPane::set_sizes(const std::vector<float>& px) {
+    // Replay first so the per-child caches the app is not replacing here
+    // (min_extents_/stretches_/collapsible_) stay aligned with children().
+    replay_split_ops(child_ops_, sizes_, min_extents_, stretches_,
+                     collapsible_);
+    child_ops_.clear();
     sizes_ = px;
     // Apply immediately: without the dirty flag relayout_if_needed would be
     // a no-op while the bounds are unchanged, leaving sizes() and the
@@ -515,6 +637,18 @@ RectF SplitPane::handle_rect(size_t i) const {
 }
 
 void SplitPane::layout_children() {
+    // Shift the four positional caches in lockstep with children(): a
+    // remove_child in the middle must drop THAT pane's entries, not
+    // truncate the tail (which would misalign every remaining pane).
+    replay_split_ops(child_ops_, sizes_, min_extents_, stretches_,
+                     collapsible_);
+    child_ops_.clear();
+    // A drag whose handle disappeared with a removed pane must not keep
+    // driving sizes_ from a stale index.
+    if (dragging_handle_ >= 0 &&
+        static_cast<size_t>(dragging_handle_ + 1) >= children().size()) {
+        dragging_handle_ = -1;
+    }
     const size_t n = children().size();
     if (n == 0) return;
 
@@ -610,6 +744,10 @@ void SplitPane::place_children() {
 }
 
 void SplitPane::relayout_if_needed() {
+    // Pending structural ops (remove/insert/z-order) invalidate the cached
+    // layout exactly like on_child_added's dirty flag. SplitPane has no
+    // visibility-mask cache, so this check is the only structural trigger.
+    if (!child_ops_.empty()) dirty_ = true;
     if (dirty_ || bounds().w != last_w_ || bounds().h != last_h_) {
         dirty_ = false;
         layout_children();
@@ -675,6 +813,12 @@ bool SplitPane::on_mouse(const MouseEvent& ev) {
                 return false;
             }
             const size_t i = static_cast<size_t>(dragging_handle_);
+            // The grabbed pane(s) may have been removed mid-drag: bail out
+            // instead of indexing sizes_ out of bounds below.
+            if (i >= n || i + 1 >= sizes_.size()) {
+                dragging_handle_ = -1;
+                return true;
+            }
             const float cur = horizontal ? ev.pos.x : ev.pos.y;
             float extent = drag_start_extent_ + (cur - drag_grab_);
 
@@ -814,6 +958,20 @@ void DockPanel::set_dock_extent(Widget* w, float px) {
 }
 
 void DockPanel::layout_children() {
+    // Drop dock/extent registrations of children that left the tree
+    // (remove_child): the raw pointers would otherwise dangle and could
+    // match a recycled address later. Comparison only -- never a
+    // dereference.
+    docks_.erase(std::remove_if(docks_.begin(), docks_.end(),
+                                [this](const std::pair<Widget*, Dock>& e) {
+        return !is_direct_child(*this, e.first);
+    }),
+                 docks_.end());
+    extents_.erase(std::remove_if(extents_.begin(), extents_.end(),
+                                  [this](const std::pair<Widget*, float>& e) {
+        return !is_direct_child(*this, e.first);
+    }),
+                   extents_.end());
     // Snapshot the mask this pass consumes (see vis_mask_* helpers above).
     vis_mask_capture(*this, last_vis_);
     const size_t n = children().size();
@@ -897,6 +1055,8 @@ void DockPanel::layout_children() {
 }
 
 void DockPanel::relayout_if_needed() {
+    // Pending structural ops invalidate the cached layout (see GridLayout).
+    if (!child_ops_.empty()) dirty_ = true;
     // A child visibility flip (raw field, no change hook) invalidates the
     // cached layout exactly like a structural change.
     if (!vis_mask_matches(*this, last_vis_)) dirty_ = true;
