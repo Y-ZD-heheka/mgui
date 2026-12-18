@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unordered_map>
 
 namespace mgui::widgets {
 
@@ -57,6 +58,47 @@ void log_mouse_dispatch(const MouseEvent& ev, const Widget* root,
         std::fflush(f);
         std::fclose(f);
     }
+}
+
+// Per-button capture bookkeeping. WidgetRoot::capture_ records WHICH widget
+// owns the mouse capture during a drag, but not WHICH button pressed it, so
+// an interleaved right-click used to clobber a left drag: the right Down
+// overwrote capture_ (context-menu routing) or cleared it (generic Down on
+// empty space), the right Up then cleared whatever remained, and the left Up
+// fell through to the plain hit-test path -- the captured widget (Slider's
+// dragging_, SplitPane's dragging_handle_, Button's pressing_) never saw its
+// own release, stayed stuck mid-gesture, and got driven by later button-less
+// hover moves (phantom input). The table records the button that owns each
+// root's capture, so only that button's Down/Up may touch it.
+//
+// The owning button lives here rather than as a WidgetRoot member because
+// this work package's file scope is limited to widgets.cpp (widget.hpp is
+// off-limits). Trade-off: a process-lifetime table with one entry per live
+// capture, keyed by root pointer. Invariant: an entry exists exactly while
+// that root's capture_ is non-null -- every capture_ write below pairs with
+// a table write/erase, and every read is guarded by capture_ != nullptr, so
+// a stale entry left by a destroyed root is never observed. Mouse events are
+// UI-thread only (see the threading note in widget.hpp), so no
+// synchronization is needed.
+std::unordered_map<const WidgetRoot*, MouseButton>& capture_button_table() {
+    static std::unordered_map<const WidgetRoot*, MouseButton> table;
+    return table;
+}
+
+// Button that owns the root's current capture. Only meaningful while
+// capture_ is non-null; falls back to Left otherwise.
+MouseButton capture_button_of(const WidgetRoot* root) {
+    auto it = capture_button_table().find(root);
+    return it == capture_button_table().end() ? MouseButton::Left
+                                              : it->second;
+}
+
+void set_capture_button(WidgetRoot* root, MouseButton b) {
+    capture_button_table()[root] = b;
+}
+
+void erase_capture_button(const WidgetRoot* root) {
+    capture_button_table().erase(root);
 }
 
 } // namespace
@@ -313,9 +355,21 @@ bool WidgetRoot::dispatch_mouse(const MouseEvent& ev) {
     if (ev.type == MouseEventType::Down && ev.button == MouseButton::Right) {
         for (Widget* w = raw; w; w = w->parent) {
             if (ContextMenu* menu = w->context_menu()) {
-                // Same capture bookkeeping as the generic Down path below:
-                // a stale capture from an earlier press must not survive.
-                capture_ = (raw && raw->enabled) ? raw : nullptr;
+                // Capture bookkeeping, per button (see capture_button_table):
+                // the right-click opens the menu but must not steal a capture
+                // owned by another button -- a left drag in flight keeps its
+                // capture and keeps being driven by its own moves. With no
+                // foreign capture, the right-click takes it as before, so a
+                // stale capture from an earlier press does not survive.
+                if (!capture_ ||
+                    capture_button_of(this) == MouseButton::Right) {
+                    capture_ = (raw && raw->enabled) ? raw : nullptr;
+                    if (capture_) {
+                        set_capture_button(this, MouseButton::Right);
+                    } else {
+                        erase_capture_button(this);
+                    }
+                }
                 menu->open_at(ev.pos);
                 log_mouse_dispatch(ev, this, raw, true);
                 return true;
@@ -335,12 +389,24 @@ bool WidgetRoot::dispatch_mouse(const MouseEvent& ev) {
     Widget* target;
     if (ev.type == MouseEventType::Down) {
         target = raw;
-        if (target && target->enabled) {
-            capture_ = target;
-            if (target->focusable) set_focus(target);
-        } else {
-            capture_ = nullptr;
-            set_focus(nullptr);
+        // Per-button capture bookkeeping: a Down from a different button
+        // while a capture is in flight must not overwrite or clear it (a
+        // right-click during a left drag used to strand the captured
+        // widget's drag state). The event still bubbles from the widget
+        // under the cursor as usual; only the capture/focus bookkeeping is
+        // skipped for the foreign press.
+        const bool foreign_press =
+            capture_ && capture_button_of(this) != ev.button;
+        if (!foreign_press) {
+            if (target && target->enabled) {
+                capture_ = target;
+                set_capture_button(this, ev.button);
+                if (target->focusable) set_focus(target);
+            } else {
+                capture_ = nullptr;
+                erase_capture_button(this);
+                set_focus(nullptr);
+            }
         }
     } else if (capture_) {
         // Drag: everything goes to the capture widget, except a release on
@@ -381,8 +447,14 @@ bool WidgetRoot::dispatch_mouse(const MouseEvent& ev) {
         target = (ev.type == MouseEventType::Move) ? hovered_ : raw;
     }
 
-    if (ev.type == MouseEventType::Up) {
+    if (ev.type == MouseEventType::Up && capture_ &&
+        ev.button == capture_button_of(this)) {
+        // Per-button capture bookkeeping: only the owning button's release
+        // ends the capture. A foreign release (right Up during a left drag)
+        // leaves it in place, so the captured widget still receives its own
+        // Up later instead of being stuck mid-gesture.
         capture_ = nullptr;
+        erase_capture_button(this);
     }
 
     if (!target) {
@@ -535,6 +607,7 @@ void WidgetRoot::open_modal(Widget* modal) {
     // checks the widget under the mouse, but the capture path bypasses it
     // (the capture target wins), so drop the capture here.
     capture_ = nullptr;
+    erase_capture_button(this);
     modal_ = modal;
     if (modal && !modal->overlay) modal->overlay = true;
     request_invalidate();
@@ -548,6 +621,7 @@ void WidgetRoot::close_modal() {
     // focus and any capture that started inside the modal.
     set_focus(nullptr);
     capture_ = nullptr;
+    erase_capture_button(this);
     request_invalidate();
 }
 
@@ -874,7 +948,12 @@ bool Slider::on_mouse(const MouseEvent& ev) {
             }
             return false;
         case MouseEventType::Up:
-            if (dragging_) {
+            // Only the left release ends the drag: capture routes releases
+            // of ANY button here, and a right/middle Up interleaved during a
+            // left drag must not clear dragging_ (same button guard as the
+            // Down above, and the rule Button/Checkbox already apply to
+            // their Up).
+            if (ev.button == MouseButton::Left && dragging_) {
                 dragging_ = false;
                 return true;
             }
