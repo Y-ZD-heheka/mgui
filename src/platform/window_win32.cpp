@@ -2,12 +2,37 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <imm.h>
+
+// IME API lives in imm32.lib; the mgui target cannot list it in
+// CMakeLists (out of scope for this change), so link it from here.
+#pragma comment(lib, "imm32")
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 namespace mgui::platform {
+
+std::vector<uint32_t> utf16_to_codepoints(std::wstring_view s) {
+    std::vector<uint32_t> out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        const uint16_t w = static_cast<uint16_t>(s[i]);
+        if (w >= 0xD800 && w <= 0xDBFF && i + 1 < s.size()) {
+            const uint16_t lo = static_cast<uint16_t>(s[i + 1]);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                out.push_back(0x10000u + ((static_cast<uint32_t>(w) - 0xD800)
+                                          << 10) +
+                              (lo - 0xDC00));
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(w);
+    }
+    return out;
+}
 
 namespace {
 
@@ -113,6 +138,15 @@ bool Window::create(const WindowConfig& cfg) {
         nullptr, nullptr, instance, this);
     if (!hwnd_) {
         return false;
+    }
+
+    // Establish the default IME context association. ImmGetContext creates
+    // the context on first call; associating it explicitly makes the
+    // window's IME state well-defined before any WM_IME_* arrives (and is
+    // what tests assert via ImmGetContext != nullptr).
+    if (HIMC himc = ImmGetContext(hwnd_)) {
+        ImmAssociateContext(hwnd_, himc);
+        ImmReleaseContext(hwnd_, himc);
     }
     return true;
 }
@@ -352,6 +386,45 @@ LRESULT Window::wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 on_char(static_cast<uint32_t>(wp));
             }
             return 0;
+        }
+
+        case WM_IME_SETCONTEXT:
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_ENDCOMPOSITION:
+        case WM_IME_COMPOSITION: {
+            // Committed composition text arrives as GCS_RESULTSTR on
+            // WM_IME_COMPOSITION; convert it to char events so controls
+            // receive CJK input through the same on_char path as WM_CHAR.
+            // Still forward to DefWindowProc so the IME manager keeps its
+            // caret/candidate-window bookkeeping. Scripted-run mode drops
+            // the text (consistent with WM_CHAR being dropped above).
+            if (msg == WM_IME_COMPOSITION && (lp & GCS_RESULTSTR) &&
+                !block_os_mouse_.load(std::memory_order_relaxed)) {
+                HIMC himc = ImmGetContext(hwnd);
+                if (himc) {
+                    const LONG len = ImmGetCompositionStringW(
+                        himc, GCS_RESULTSTR, nullptr, 0);
+                    if (len > 0) {
+                        std::wstring text(
+                            static_cast<size_t>(len) / sizeof(wchar_t),
+                            L'\0');
+                        const LONG got = ImmGetCompositionStringW(
+                            himc, GCS_RESULTSTR, text.data(), len);
+                        if (got > 0) {
+                            text.resize(static_cast<size_t>(got) /
+                                        sizeof(wchar_t));
+                            if (on_char) {
+                                for (uint32_t cp :
+                                     utf16_to_codepoints(text)) {
+                                    on_char(cp);
+                                }
+                            }
+                        }
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
 
         default:

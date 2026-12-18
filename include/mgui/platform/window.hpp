@@ -7,10 +7,18 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace mgui::platform {
+
+// Converts a UTF-16 string (e.g. IME composition result text, which the
+// Win32 IME delivers as UTF-16) into its Unicode codepoint sequence.
+// Surrogate pairs are combined; lone surrogates pass through as-is.
+// Exposed for direct unit testing of the composition -> char-event path.
+std::vector<uint32_t> utf16_to_codepoints(std::wstring_view s);
 
 struct WindowConfig {
     std::wstring title = L"MGUI";
@@ -53,7 +61,9 @@ public:
     // WM_L/M/RBUTTONDOWN/UP, WM_MOUSEWHEEL/HWHEEL and WM_KEYDOWN/KEYUP/
     // WM_CHAR (a stray real Esc/Tab during a scripted run would otherwise
     // perturb the UI). WM_SYSKEY* is left to DefWindowProc so Alt+F4 can
-    // still close a hung window; close/resize/paint are unaffected.
+    // still close a hung window; close/resize/paint are unaffected. IME
+    // composition text (WM_IME_COMPOSITION results) is likewise not
+    // delivered to on_char while blocking.
     // Thread-safe; off by default.
     void set_block_os_mouse(bool v) {
         block_os_mouse_.store(v, std::memory_order_relaxed);

@@ -90,8 +90,9 @@ public:
         frame_->quads.push_back(q);
     }
 
-    // Draws UTF-8 text with the pen at (x, baseline_y). Non-ASCII codepoints
-    // are skipped (the baked atlas covers ASCII 32..126).
+    // Draws UTF-8 text with the pen at (x, baseline_y). Codepoints outside
+    // the atlas coverage set (FontAtlas::covers) are skipped and bill half
+    // a pixel size of pen advance.
     void text(std::string_view utf8, float x, float baseline_y, Color color,
               float scale = 1.0f) {
         if (!frame_ || !atlas_ || !atlas_->valid()) return;
@@ -101,10 +102,10 @@ public:
             unsigned char c = static_cast<unsigned char>(utf8[i]);
             size_t seq_len = utf8_seq_len(c);
             if (seq_len > 1 && i + seq_len <= utf8.size()) {
-                // Multi-byte sequence: decode if it fits the atlas range.
+                // Multi-byte sequence: decode if it fits the atlas coverage.
                 uint32_t cp = decode_utf8(utf8.substr(i, seq_len));
                 i += seq_len;
-                if (cp >= FontAtlas::kFirstChar && cp <= FontAtlas::kLastChar) {
+                if (atlas_->covers(cp)) {
                     pen_x = emit_glyph(static_cast<char32_t>(cp), pen_x,
                                        baseline_y, color, scale);
                 } else {
@@ -113,16 +114,17 @@ public:
                 continue;
             }
             i += 1;
-            if (c >= FontAtlas::kFirstChar && c <= FontAtlas::kLastChar) {
+            if (atlas_->covers(static_cast<char32_t>(c))) {
                 pen_x = emit_glyph(static_cast<char32_t>(c), pen_x, baseline_y,
                                    color, scale);
             }
         }
     }
 
-    // Shared advance model: codepoints inside the baked atlas range (ASCII
-    // 32..126) bill their glyph advance, any other codepoint bills half the
-    // pixel size (the atlas covers ASCII only). text_width() delegates here
+    // Shared advance model: codepoints inside the baked atlas coverage set
+    // (FontAtlas::covers -- ASCII, kana, common CJK) bill their glyph
+    // advance, any other codepoint bills half the pixel size.
+    // text_width() delegates here
     // and text()'s pen loop follows the same rules, so measurement and
     // drawing cannot diverge. The old per-byte billing made text_width()
     // diverge from text()'s pen: a 3-byte CJK codepoint advanced the pen
@@ -140,7 +142,7 @@ public:
             if (seq_len > 1 && i + seq_len <= utf8.size()) {
                 uint32_t cp = decode_utf8(utf8.substr(i, seq_len));
                 i += seq_len;
-                if (cp >= FontAtlas::kFirstChar && cp <= FontAtlas::kLastChar) {
+                if (atlas.covers(cp)) {
                     total += atlas.glyph(static_cast<char32_t>(cp)).advance *
                              scale;
                 } else {
@@ -149,7 +151,7 @@ public:
                 continue;
             }
             i += 1;
-            if (c >= FontAtlas::kFirstChar && c <= FontAtlas::kLastChar) {
+            if (atlas.covers(static_cast<char32_t>(c))) {
                 total += atlas.glyph(static_cast<char32_t>(c)).advance * scale;
             }
         }
@@ -185,7 +187,7 @@ public:
             if (seq_len > 1 && i + seq_len <= utf8.size()) {
                 uint32_t cp = decode_utf8(utf8.substr(i, seq_len));
                 i += seq_len;
-                if (cp >= FontAtlas::kFirstChar && cp <= FontAtlas::kLastChar) {
+                if (atlas_->covers(cp)) {
                     pen += atlas_->glyph(static_cast<char32_t>(cp)).advance *
                            scale;
                 } else {
@@ -193,7 +195,7 @@ public:
                 }
             } else {
                 i += 1;
-                if (c >= FontAtlas::kFirstChar && c <= FontAtlas::kLastChar) {
+                if (atlas_->covers(static_cast<char32_t>(c))) {
                     pen += atlas_->glyph(static_cast<char32_t>(c)).advance *
                            scale;
                 }

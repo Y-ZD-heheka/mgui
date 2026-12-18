@@ -658,7 +658,9 @@ TEST(StackAutoRelayoutTest, StackRelayoutsOnResizeAndAddChild) {
 // ---------------------------------------------------------------------------
 // CJK / non-ASCII measurement: text_width() must equal the pen advance
 // text() applies (the old per-byte billing charged a 3-byte codepoint
-// three times).
+// three times). The atlas now covers common CJK + kana, so covered CJK
+// codepoints bill their real glyph advance and draw glyph quads; only
+// codepoints outside the coverage set bill half the pixel size.
 // ---------------------------------------------------------------------------
 
 TEST(CJKTextTest, CJKTextWidthMatchesPenAdvance) {
@@ -668,20 +670,30 @@ TEST(CJKTextTest, CJKTextWidthMatchesPenAdvance) {
     Frame frame;
     RenderContext rc(a);
     rc.begin_frame(frame, 400, 100);
-    // 'A' + U+4E2D (CJK, 3 UTF-8 bytes, outside the atlas range) + 'A'.
+    // 'A' + U+4E2D (CJK, 3 UTF-8 bytes, inside the atlas coverage) + 'A'.
     const std::string s = "A中A";
     const float base_x = 10.0f;
     rc.text(s, base_x, 50.0f, {255, 255, 255, 255});
     rc.end_frame();
 
-    // Pen model: in-atlas codepoints bill their glyph advance, anything
-    // else half the pixel size (the atlas covers ASCII 32..126 only).
+    // Pen model: codepoints inside the atlas coverage (FontAtlas::covers --
+    // ASCII, kana, common CJK) bill their glyph advance, anything else half
+    // the pixel size.
     const float half = 0.5f * a.pixel_size();
     const float adv_a = a.glyph('A').advance;
-    EXPECT_FLOAT_EQ(rc.text_width(s), adv_a + half + adv_a);
+    const float adv_zhong = a.glyph(0x4E2D).advance; // 中
+    ASSERT_TRUE(a.covers(0x4E2D));
+    EXPECT_FLOAT_EQ(rc.text_width(s), adv_a + adv_zhong + adv_a);
     EXPECT_FLOAT_EQ(rc.text_width("A"), adv_a);
-    EXPECT_FLOAT_EQ(rc.text_width("中"), half);
-    EXPECT_FLOAT_EQ(rc.text_width("你好世界"), 4.0f * half);
+    EXPECT_FLOAT_EQ(rc.text_width("中"), adv_zhong);
+    // 你好世界 all in the common subset.
+    ASSERT_TRUE(a.covers(0x4F60) && a.covers(0x597D) && a.covers(0x4E16) &&
+                a.covers(0x754C));
+    EXPECT_FLOAT_EQ(rc.text_width("你好世界"),
+                    a.glyph(0x4F60).advance + a.glyph(0x597D).advance +
+                        a.glyph(0x4E16).advance + a.glyph(0x754C).advance);
+    // Uncovered codepoints (U+2603 snowman) still bill half a pixel size.
+    EXPECT_FLOAT_EQ(rc.text_width("\xE2\x98\x83"), half);
     // ASCII regression: per-character billing == the old per-byte one.
     EXPECT_FLOAT_EQ(rc.text_width("Hello"),
                     a.glyph('H').advance + a.glyph('e').advance +
@@ -689,19 +701,20 @@ TEST(CJKTextTest, CJKTextWidthMatchesPenAdvance) {
                         a.glyph('o').advance);
 
     // Measured width == drawn width: the emitted glyph quads show where the
-    // pen actually landed. "A中A" emits exactly two 'A' glyphs (the CJK
-    // codepoint draws nothing but advances the pen); the second one sits at
-    // base_x + adv('A') + half, i.e. the measured prefix width of "A中".
+    // pen actually landed. "A中A" now emits three glyph quads (the CJK
+    // codepoint is covered and draws); each sits at the measured prefix
+    // width of the text before it.
     std::vector<const Quad*> glyphs;
     for (const auto& q : frame.quads) {
         if (q.texture == TextureSlot::Atlas) glyphs.push_back(&q);
     }
-    ASSERT_EQ(glyphs.size(), 2u);
+    ASSERT_EQ(glyphs.size(), 3u);
     EXPECT_FLOAT_EQ(glyphs[0]->x, base_x);
-    EXPECT_FLOAT_EQ(glyphs[1]->x, base_x + adv_a + half);
-    EXPECT_FLOAT_EQ(rc.text_width("A中"), glyphs[1]->x - base_x);
+    EXPECT_FLOAT_EQ(glyphs[1]->x, base_x + adv_a);
+    EXPECT_FLOAT_EQ(glyphs[2]->x, base_x + adv_a + adv_zhong);
+    EXPECT_FLOAT_EQ(rc.text_width("A中"), glyphs[2]->x - base_x);
     // The full pen advance (last glyph start + its advance) == text_width.
-    EXPECT_FLOAT_EQ(rc.text_width(s), (glyphs[1]->x - base_x) + adv_a);
+    EXPECT_FLOAT_EQ(rc.text_width(s), (glyphs[2]->x - base_x) + adv_a);
 
     // Label's atlas-based measurement uses the same per-codepoint model.
     Label lbl("A中A");
